@@ -1,18 +1,11 @@
-"""纯项圈端侧行为驱动 · 硬件行为 C 评分评估引擎（输出 C0 / C1 / C2 + c_value + is_red_flag）。
+"""纯项圈端侧行为驱动 · 硬件行为 C 评分评估引擎（输出 C0 / C1 / C2 + c_value + is_red_flag + 简短/详细双层解释）。
 
 职责边界说明：
 - 算法侧仅负责基于项圈端侧行为事件（活动=1 / 睡觉=2 / 抓挠=3 / 松动=4 / 未佩戴=5）评估硬件行为等级
-  **C0 / C1 / C2**、行为风险分 **c_value (0~100)** 与红旗信号 **is_red_flag**；
+  **C0 / C1 / C2**、行为风险分 **c_value (0~100)**、红旗信号 **is_red_flag**，以及配套的两层可解释文案：
+  1) **reason_brief**：一句话简短说明为什么判定为当前 C 结果；
+  2) **reason_detail**：包含结论概率、佩戴与基线背景、频次时长偏离、簇发与睡眠打断、判定规则在内的详细说明；
 - 综合皮肤协议状态（S 等级）由后端结合本算法输出的 C 等级、宠主问卷及复查状态综合判定，算法侧不输出 S 等级。
-
-核心机制：
-1. 16/19 维特征 + XGBoost/GBDT/RF 三模型软投票融合（JSON 树纯 NumPy 推理，无 pickle 版本依赖）；
-2. 端侧嵌套抓挠区间求并去重 + <=90min 静息佩戴空档桥接；
-3. 抗蓝牙断联三档佩戴门控：
-   - 绿灯 (>=12h)：正常输出 C0/C1/C2，并纳入 30 天个体绿灯基线；
-   - 黄灯 (4~12h)：半天佩戴单向高置信预警（仅高把握 C1/C2 预警，C0 仅观察且绝不污染个体基线）；
-   - 红灯 (<4h)  ：有效佩戴不足，跳过评估、不误报、原样保留连抓天数；
-4. 冷启动与个体基线：前 1~2 绿灯天适应期保护、满 5 绿灯天自动剥离新戴项圈不适应尖峰、经验贝叶斯收缩。
 """
 from __future__ import annotations
 
@@ -31,6 +24,17 @@ from timezones import resolve as resolve_tz
 
 C_LEVEL_NAMES = {0: "C0", 1: "C1", 2: "C2"}
 C_LEVEL_LABELS_ZH = {0: "行为正常", 1: "行为轻度异常", 2: "行为明显异常"}
+PHASE_LABELS_ZH = {
+    0: "新戴适应学习期(<3绿灯天)",
+    1: "基线初评期(3~6绿灯天)",
+    2: "基线进阶期(7~29绿灯天)",
+    3: "个体基线稳态期(>=30绿灯天)",
+}
+QUALITY_LABELS_ZH = {
+    "green": "绿灯完整佩戴(>=12h，计入个体基线)",
+    "yellow": "黄灯半天佩戴(4~12h，仅单向高把握预警，不污染基线)",
+    "red": "红灯佩戴不足(<4h，跳过模型评估)",
+}
 
 FEATURE_KEYS_16 = [
     "scratch_per_h",
@@ -155,13 +159,11 @@ def predict_c_proba_single(features: dict[str, float], bundle: dict | None = Non
     n_cls = len(m_dict["classes"])
     w_xgb, w_gbdt, w_rf = m_dict["voting_weights"]
 
-    # 1) XGBoost multi:softprob
     z_xgb = np.array(m_dict["xgb"]["raw_base_score"], dtype=np.float64)
     for ti, tr in enumerate(m_dict["xgb"]["trees"]):
         z_xgb[ti % n_cls] += _eval_xgb_tree(tr, x, fmap)
     p_xgb = _softmax_1d(z_xgb)
 
-    # 2) GradientBoostingClassifier
     z_gbdt = np.array(m_dict["gbdt"]["init"], dtype=np.float64)
     lr = float(m_dict["gbdt"]["lr"])
     for stg in m_dict["gbdt"]["stages"]:
@@ -169,7 +171,6 @@ def predict_c_proba_single(features: dict[str, float], bundle: dict | None = Non
             z_gbdt[ci] += lr * _eval_sk_tree(tr, x)[0]
     p_gbdt = _softmax_1d(z_gbdt)
 
-    # 3) RandomForestClassifier
     p_rf = np.zeros(n_cls, dtype=np.float64)
     for tr in m_dict["rf"]["trees"]:
         v = np.array(_eval_sk_tree(tr, x), dtype=np.float64)
@@ -183,16 +184,14 @@ def predict_c_proba_single(features: dict[str, float], bundle: dict | None = Non
     return p_ens.astype(np.float64), f"{b.get('version', 'cscore_v2')}:{variant}"
 
 
-# 保留函数别名兼容调用
 predict_skin_proba_single = predict_c_proba_single
 
 
 # ---------------------------------------------------------------------------
-# 佩戴质量门控、30天因果个体基线与 16/19 维特征计算
+# 佩戴质量门控、30天因果个体基线与双层可解释文案生成
 # ---------------------------------------------------------------------------
 
 def quality_tier_of_minutes(wear_minutes: float) -> str:
-    """三档佩戴质量门控：green (>=12h) / yellow (4~12h) / red (<4h)。"""
     if wear_minutes >= settings.skin_green_wear_minutes:
         return "green"
     if wear_minutes >= settings.skin_yellow_wear_minutes:
@@ -201,7 +200,6 @@ def quality_tier_of_minutes(wear_minutes: float) -> str:
 
 
 def quality_code_of_tier(qt: str) -> int:
-    """映射到 MySQL data_quality 字段：0=绿灯完整，2=黄灯半天佩戴，1=红灯无效跳过。"""
     if qt == "green":
         return 0
     if qt == "yellow":
@@ -226,10 +224,6 @@ def compute_personal_baseline_rate(
     today_rate: float,
     pop_prior: float | None = None,
 ) -> tuple[float, int, int]:
-    """计算因果 30 天绿灯中位数个体基线（次/有效佩戴小时）。
-
-    返回 (base_rate_per_h, n_green_30d, total_green_days)。
-    """
     prior = float(pop_prior if pop_prior is not None else settings.skin_pop_healthy_rate)
     green_all: list[tuple[int, float]] = []
     for h in sorted(history, key=lambda r: r.stat_date_ts):
@@ -246,7 +240,6 @@ def compute_personal_baseline_rate(
     cutoff_ts = today_ts - 30 * 86_400_000
     rates_30d = [r for ts, r in green_all if ts >= cutoff_ts]
 
-    # 新戴项圈不适应尖峰剥离：若满 >=5 个绿灯天，且前 1~2 天高于后续稳态中位数 1.5x，则剔除
     if len(rates_30d) >= 5:
         later_med = float(np.median(rates_30d[2:]))
         cleaned = [
@@ -275,7 +268,6 @@ def _local_hour(ts_ms: int, tz_name: str | None) -> float:
 
 
 def _local_day_windows_ms(day_start_ms: int, tz_name: str | None) -> tuple[int, list[tuple[int, int]], list[tuple[int, int]]]:
-    """返回当地该自然日的 (day_end_ms, night_windows, deep_night_windows)，兼容夏令时 23h/25h 日。"""
     tz = resolve_tz(tz_name)
     dt0 = datetime.fromtimestamp(day_start_ms / 1000.0, tz=dt_tz.utc).astimezone(tz)
     d0 = dt0.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -306,23 +298,180 @@ def _overlap_ms(intervals: list[tuple[int, int]], windows: list[tuple[int, int]]
     return tot
 
 
+def _build_c_explanations(
+    *,
+    decision_tag: str,
+    c_level: str,
+    c_idx: int,
+    c_value: float,
+    is_red_flag: bool,
+    probs: tuple[float, float, float],
+    qt: str,
+    wear_minutes: int,
+    wear_h: float,
+    phase: int,
+    n_g30: int,
+    total_green: int,
+    base_rate: float,
+    rate: float,
+    ema3: float,
+    rel_ratio: float,
+    rel_pop_ratio: float,
+    ev_cnt: int,
+    tot_dur_sec: float,
+    avg_dur_sec: float,
+    max_dur_sec: float,
+    cluster_cnt: int,
+    night_cnt: int,
+    deep_night_cnt: int,
+    rest_int_cnt: int,
+    final_streak: int,
+) -> tuple[str, str]:
+    """构建 (reason_brief, reason_detail) 双层解释文案。"""
+    p0, p1, p2 = probs
+    pop_prior = settings.skin_pop_healthy_rate
+    phase_zh = PHASE_LABELS_ZH.get(phase, f"阶段{phase}")
+    qt_zh = QUALITY_LABELS_ZH.get(qt, qt)
+    burst_pct = (cluster_cnt / max(ev_cnt, 1)) * 100.0 if ev_cnt > 0 else 0.0
+
+    # 1) 红灯（佩戴 <4h 跳过）
+    if decision_tag == "red_gate":
+        brief = (
+            f"C0（佩戴不足跳过评估）：当日有效佩戴仅 {wear_h:.1f} 小时（<4h 门槛），"
+            f"数据不足跳过模型判定，默认维持 C0。"
+        )
+        detail = (
+            f"【评估结论】输出等级 C0（C评分 0.0/100，红旗=否；因有效佩戴不足跳过模型推理）。"
+            f"【佩戴与基线】当日有效佩戴 {wear_h:.1f} 小时（{wear_minutes} 分钟），属于{qt_zh}；"
+            f"历史累计 {total_green} 个绿灯有效天（近30天 {n_g30} 天，{phase_zh}），当前个体基线 {base_rate:.2f} 次/h（群体健康参考 {pop_prior:.2f} 次/h）。"
+            f"【当日片段统计】短时佩戴期间记录到抓挠 {ev_cnt} 次（累计 {tot_dur_sec:.1f} 秒，单次最长 {max_dur_sec:.1f} 秒）。"
+            f"【判定依据】有效佩戴低于 4 小时采样代表性不足，为防止短时样本放大假阳性，系统按门控规则跳过评估、不计入基线，并原样保留此前连续异常计数（{final_streak} 天）。"
+        )
+        return brief, detail
+
+    # 2) 新戴前 1~2 绿灯天适应期保护
+    if decision_tag == "phase0_learning":
+        brief = (
+            f"C0（基线学习期 {total_green}/3 绿灯天）：当日抓挠 {rate:.2f} 次/h（共 {ev_cnt} 次），"
+            f"处于新戴项圈适应保护期，暂不判为异常。"
+        )
+        detail = (
+            f"【评估结论】输出等级 C0（学习期折算 C评分 {c_value:.1f}/100，红旗=否），"
+            f"原始三模型融合概率 P(C0)={p0:.1%} / P(C1)={p1:.1%} / P(C2)={p2:.1%}。"
+            f"【佩戴与基线】当日有效佩戴 {wear_h:.1f} 小时（{wear_minutes} 分钟，{qt_zh}）；"
+            f"当前为第 {total_green}/3 个绿灯有效天（{phase_zh}），经验贝叶斯过渡基线 {base_rate:.2f} 次/h（群体健康参考 {pop_prior:.2f} 次/h）。"
+            f"【频次与时长】当日共抓挠 {ev_cnt} 次（{rate:.2f} 次/h，3日平滑 {ema3:.2f} 次/h），"
+            f"累计时长 {tot_dur_sec:.1f} 秒（平均单次 {avg_dur_sec:.1f} 秒，单次最长 {max_dur_sec:.1f} 秒）。"
+            f"【簇发与睡眠影响】10分钟内连续簇发 {cluster_cnt} 次（占 {burst_pct:.0f}%），"
+            f"夜间(22:00-06:00)抓挠 {night_cnt} 次，凌晨深睡(00:00-05:00) {deep_night_cnt} 次，打断持续睡眠 {rest_int_cnt} 次。"
+            f"【判定依据】犬只首次佩戴项圈前 1~2 天普遍存在异物适应性抓挠，当日未触发极端狂挠红旗（>=3.5次/h且>=5分钟或单次>=75秒），故按适应期保护输出 C0 并继续建立个体基线。"
+        )
+        return brief, detail
+
+    # 3) 通用定量明细块（供 C0/C1/C2 共享）
+    common_metrics = (
+        f"【评估结论】输出等级 {c_level}（{C_LEVEL_LABELS_ZH[c_idx]}，C评分 {c_value:.1f}/100，"
+        f"红旗={'是' if is_red_flag else '否'}），三模型软投票概率 P(C0)={p0:.1%} / P(C1)={p1:.1%} / P(C2)={p2:.1%}。"
+        f"【佩戴与基线】当日有效佩戴 {wear_h:.1f} 小时（{wear_minutes} 分钟，{qt_zh}）；"
+        f"近30天有效绿灯 {n_g30} 天（累计 {total_green} 天，{phase_zh}），个体健康基线 {base_rate:.2f} 次/h（群体健康参考 {pop_prior:.2f} 次/h）。"
+        f"【频次与时长】当日共抓挠 {ev_cnt} 次（{rate:.2f} 次/h，为个体基线的 {rel_ratio:.2f} 倍、健康犬均值的 {rel_pop_ratio:.2f} 倍，3日平滑 {ema3:.2f} 次/h）；"
+        f"累计时长 {tot_dur_sec:.1f} 秒，平均单次 {avg_dur_sec:.1f} 秒，单次最长 {max_dur_sec:.1f} 秒。"
+        f"【簇发与睡眠影响】10分钟内连续簇发 {cluster_cnt} 次（占 {burst_pct:.0f}%）；"
+        f"夜间(22:00-06:00)抓挠 {night_cnt} 次，凌晨深睡(00:00-05:00) {deep_night_cnt} 次，打断持续睡眠/静息 {rest_int_cnt} 次，连续异常天数 {final_streak} 天。"
+    )
+
+    # 4) C0 各类正常场景
+    if c_idx == 0:
+        if decision_tag == "quiet_guardrail_c0":
+            brief = (
+                f"C0 行为正常：全天佩戴 {wear_h:.1f}h 仅抓挠 {ev_cnt} 次（{rate:.2f} 次/h，累计 {tot_dur_sec:.0f} 秒），"
+                f"频次与时长均处于极低水平。"
+            )
+            rule_desc = "当日抓挠频率 <0.35 次/h、总时长 <45 秒且单次最长 <18 秒，命中极低抓挠防误报护栏，确认为 C0 行为正常。"
+        elif decision_tag == "yellow_suppressed_c0":
+            brief = (
+                f"C0 半天佩戴观察中：佩戴 {wear_h:.1f}h 内抓挠 {ev_cnt} 次（{rate:.2f} 次/h），"
+                f"未达半天高把握异常阈值，暂维持 C0 观察。"
+            )
+            rule_desc = "当日为 4~12h 黄灯半天佩戴，轻度波动尚未达到半天单向高置信预警线（P(C1)>=50% 或相对基线>=2.0倍），按降噪门控维持 C0 且当日数据不污染个体基线。"
+        elif qt == "yellow":
+            brief = (
+                f"C0 行为正常（半天佩戴 {wear_h:.1f}h）：期间抓挠 {ev_cnt} 次（{rate:.2f} 次/h，基线 {base_rate:.2f} 次/h），"
+                f"未见异常抓挠信号。"
+            )
+            rule_desc = f"三模型融合以 P(C0)={p0:.1%} 判定行为正常；因佩戴不足 12 小时，当日仅输出评估结论而不更新 30 天绿灯基线。"
+        else:
+            if rate <= base_rate * 0.85:
+                cmp_txt = f"低于个体基线（{base_rate:.2f} 次/h）"
+            elif rate <= base_rate * 1.25:
+                cmp_txt = f"与个体基线（{base_rate:.2f} 次/h）基本一致"
+            else:
+                cmp_txt = f"略高于个体基线（{base_rate:.2f} 次/h）但仍在正常波动范围内"
+            brief = f"C0 行为正常：当日抓挠 {ev_cnt} 次（{rate:.2f} 次/h），{cmp_txt}，昼夜与睡眠节律正常。"
+            rule_desc = f"16维行为特征经 XGBoost+GBDT+RF 三模型融合推理（P(C0)={p0:.1%} 主导），频次、时长、簇发度及夜间睡眠均未见异常偏离，判定为 C0。"
+        return brief, common_metrics + f"【判定依据】{rule_desc}"
+
+    # 5) C1 / C2 异常场景
+    highlights: list[str] = []
+    if deep_night_cnt >= 2 or (deep_night_cnt >= 1 and c_idx == 2):
+        highlights.append(f"凌晨深睡抓挠{deep_night_cnt}次")
+    if rest_int_cnt >= 2 or (rest_int_cnt >= 1 and c_idx == 2):
+        highlights.append(f"打断睡眠/静息{rest_int_cnt}次")
+    if rel_ratio >= 1.6:
+        highlights.append(f"较自身基线升高{rel_ratio:.1f}倍({rate:.2f}次/h)")
+    elif rel_pop_ratio >= 1.8:
+        highlights.append(f"高于健康犬均值{rel_pop_ratio:.1f}倍({rate:.2f}次/h)")
+    else:
+        highlights.append(f"抓挠频率{rate:.2f}次/h(共{ev_cnt}次)")
+    if cluster_cnt >= 3:
+        highlights.append(f"密集簇发抓挠{cluster_cnt}次")
+    if max_dur_sec >= 25.0:
+        highlights.append(f"单次最长{max_dur_sec:.0f}秒")
+    if final_streak >= 2:
+        highlights.append(f"连续{final_streak}天偏高")
+    if qt == "yellow":
+        highlights.append(f"半天佩戴({wear_h:.1f}h)单向预警")
+
+    rf_tag = "（触发红旗）" if is_red_flag else ""
+    brief = f"{c_level} {C_LEVEL_LABELS_ZH[c_idx]}{rf_tag}：" + "、".join(highlights[:4]) + "。"
+
+    if decision_tag == "red_flag_guardrail_c2":
+        rule_desc = (
+            "命中红旗强异常规则（相对自身基线激增>=3倍且高频长抓挠、或单次连续狂挠>=60秒、或多次打断持续睡眠），"
+            f"结合模型概率 P(C2)={p2:.1%} 直接定级为 C2 明显异常（红旗={'是' if is_red_flag else '否'}）。"
+        )
+    elif decision_tag == "streak_guardrail_c2":
+        rule_desc = f"抓挠已连续 {final_streak} 天持续偏离基线且伴随较高异常倾向（P(C2)={p2:.1%}，频率 {rate:.2f} 次/h），按持续性升级规则判定为 C2。"
+    elif decision_tag == "moderate_guardrail_c1":
+        rule_desc = f"抓挠频率连续 {final_streak} 天高于自身基线 {rel_ratio:.1f} 倍（{rate:.2f} 次/h），命中持续抬头预警护栏，判定为 C1 轻度异常。"
+    else:
+        dom_p = p1 if c_idx == 1 else p2
+        rule_desc = (
+            f"16维行为特征经 XGBoost+GBDT+RF 三模型软投票融合推理（P({c_level})={dom_p:.1%} 主导），"
+            f"综合考虑个体基线偏离（{rel_ratio:.2f}x）、簇发强度（{cluster_cnt}次）与夜间睡眠打断（{rest_int_cnt}次），判定为 {c_level}。"
+        )
+    return brief, common_metrics + f"【判定依据】{rule_desc}"
+
+
 @dataclass
 class BehaviorCEvalResult:
-    c_level: str                   # "C0" / "C1" / "C2"（硬件行为评估输出，不涉足后端 S 等级）
+    c_level: str                   # "C0" / "C1" / "C2"
     c_idx: int                     # 0=C0 / 1=C1 / 2=C2
-    c_value: float                 # 0~100 硬件行为风险评分（<30 C0, 30~49.9 C1, >=50 C2）
-    is_red_flag: bool              # 是否触发强红旗信号（如单次>=60s狂挠、相对基线>=3x高频发作等）
+    c_value: float                 # 0~100 硬件行为风险评分
+    is_red_flag: bool              # 是否触发强红旗信号
     probabilities: tuple[float, float, float]  # (p_c0, p_c1, p_c2)
+    reason_brief: str              # 简单说明：一句话解释为什么是该 C 结果（C0/C1/C2 全覆盖）
+    reason_detail: str             # 详细说明：分维度定量指标与模型/规则完整判定依据
     quality_tier: str              # "green" / "yellow" / "red"
     data_quality: int              # 0=绿, 2=黄, 1=红
     wear_minutes: int
     scratch_count: int
     scratch_duration_sec: float
     scratch_max_dur_sec: float
-    eval_phase: int                # 0=适应期(<3绿灯天), 1=初评(3~6天), 2=进阶(7~29天), 3=稳态(>=30天)
+    eval_phase: int
     valid_days_30d: int
     total_green_days: int
-    baseline_rate_per_h: float     # 个体基线（次/佩戴小时）
+    baseline_rate_per_h: float
     scratch_per_h: float
     ema3_rate_per_h: float
     cluster_count: int
@@ -331,8 +480,8 @@ class BehaviorCEvalResult:
     rest_interrupt_count: int
     consec_abnormal: int
     is_abnormal: bool
-    alert_level: int               # 0=C0正常, 1=C1轻度异常, 2=C2明显异常, 3=C2连续多日高风险
-    alert_reason: str | None
+    alert_level: int
+    alert_reason: str | None       # 兼容旧字段（异常/门控/学习期填入简短说明，常规稳态C0为None）
     features: dict[str, float]
     model_version: str
 
@@ -346,7 +495,7 @@ def evaluate_daily_c_score(
     max_bridge_gap_minutes: int | None = None,
 ) -> BehaviorCEvalResult:
     """输入当日端侧行为事件 [(ts_start_ms, ts_end_ms, behavior_code, confidence), ...] 与历史记录，
-    输出完整硬件行为 C0/C1/C2 评估结果。
+    输出完整硬件行为 C0/C1/C2 结果以及简短/详细双层解释。
     """
     hist_sorted = sorted(
         [h for h in (history or []) if h.stat_date_ts < stat_date_ts],
@@ -453,15 +602,48 @@ def evaluate_daily_c_score(
         prev_streak = int(h.consec_abnormal)
         break
 
+    rel_ratio = (rate + 0.15) / (base_rate + 0.15)
+    rel_pop_ratio = (rate + 0.1) / (settings.skin_pop_healthy_rate + 0.1)
+
     if qt == "red":
         empty_feats = {k: 0.0 for k in FEATURE_KEYS_16}
         empty_feats["wear_ratio"] = wear_h / 24.0
+        brief, detail = _build_c_explanations(
+            decision_tag="red_gate",
+            c_level="C0",
+            c_idx=0,
+            c_value=0.0,
+            is_red_flag=False,
+            probs=(1.0, 0.0, 0.0),
+            qt="red",
+            wear_minutes=wear_minutes_i,
+            wear_h=wear_h,
+            phase=phase,
+            n_g30=n_g30,
+            total_green=total_green,
+            base_rate=base_rate,
+            rate=rate,
+            ema3=ema3,
+            rel_ratio=rel_ratio,
+            rel_pop_ratio=rel_pop_ratio,
+            ev_cnt=ev_cnt,
+            tot_dur_sec=tot_dur_sec,
+            avg_dur_sec=avg_dur_sec,
+            max_dur_sec=max_dur_sec,
+            cluster_cnt=cluster_cnt,
+            night_cnt=night_cnt,
+            deep_night_cnt=deep_night_cnt,
+            rest_int_cnt=rest_int_cnt,
+            final_streak=prev_streak,
+        )
         return BehaviorCEvalResult(
             c_level="C0",
             c_idx=0,
             c_value=0.0,
             is_red_flag=False,
             probabilities=(1.0, 0.0, 0.0),
+            reason_brief=brief,
+            reason_detail=detail,
             quality_tier="red",
             data_quality=1,
             wear_minutes=wear_minutes_i,
@@ -481,12 +663,11 @@ def evaluate_daily_c_score(
             consec_abnormal=prev_streak,
             is_abnormal=False,
             alert_level=0,
-            alert_reason=f"有效佩戴时长不足4小时({wear_h:.1f}h)，跳过当日C评分评估",
+            alert_reason=brief,
             features=empty_feats,
             model_version="skip:red_wear_gate",
         )
 
-    rel_ratio = (rate + 0.15) / (base_rate + 0.15)
     elevated_prelim = (rel_ratio >= 1.45 and rate >= 0.75) or rate >= 1.6
     if elevated_prelim:
         streak = prev_streak + 1
@@ -510,7 +691,7 @@ def evaluate_daily_c_score(
         "rel_count_ratio": float(rel_ratio),
         "persistence_bridged": float(min(streak, 7)),
         "wear_ratio": float(wear_h / 24.0),
-        "rel_pop_ratio": float((rate + 0.1) / (settings.skin_pop_healthy_rate + 0.1)),
+        "rel_pop_ratio": float(rel_pop_ratio),
         "sec_per_day": float(tot_dur_sec * (24.0 / max(wear_h, 4.0))),
         "deep_night_rate": float(deep_night_cnt / deep_night_wear_h),
         "rest_interrupted_rate": float(rest_int_cnt / max(wear_h, 1.0)),
@@ -523,6 +704,7 @@ def evaluate_daily_c_score(
     probs, model_ver = predict_c_proba_single(feats)
     p0, p1, p2 = float(probs[0]), float(probs[1]), float(probs[2])
     c_idx = int(np.argmax(probs))
+    decision_tag = "model_ensemble"
 
     red_flag_hit = (
         (rel_ratio >= 3.0 and rate >= 1.8 and dur_min >= 3.0)
@@ -533,19 +715,58 @@ def evaluate_daily_c_score(
     if rate < 0.35 and dur_min < 0.75 and max_dur_sec < 18.0:
         c_idx = 0
         red_flag_hit = False
-    elif red_flag_hit or (streak >= 3 and (p2 >= 0.38 or rate >= 2.2)):
+        decision_tag = "quiet_guardrail_c0"
+    elif red_flag_hit:
+        c_idx = 2
+        decision_tag = "red_flag_guardrail_c2"
+    elif streak >= 3 and (p2 >= 0.38 or rate >= 2.2):
+        if c_idx != 2:
+            decision_tag = "streak_guardrail_c2"
         c_idx = 2
     elif c_idx == 0 and rel_ratio >= 1.8 and rate >= 1.0 and streak >= 2:
         c_idx = 1
+        decision_tag = "moderate_guardrail_c1"
 
     extreme_cold_flare = (rate >= 3.5 and dur_min >= 5.0) or max_dur_sec >= 75.0
     if phase == 0 and not extreme_cold_flare:
+        c_val_learn = round(min(28.0, 12.0 * p1 + 22.0 * p2), 1)
+        probs_r = (round(p0, 4), round(p1, 4), round(p2, 4))
+        brief, detail = _build_c_explanations(
+            decision_tag="phase0_learning",
+            c_level="C0",
+            c_idx=0,
+            c_value=c_val_learn,
+            is_red_flag=False,
+            probs=probs_r,
+            qt=qt,
+            wear_minutes=wear_minutes_i,
+            wear_h=wear_h,
+            phase=phase,
+            n_g30=n_g30,
+            total_green=total_green,
+            base_rate=base_rate,
+            rate=rate,
+            ema3=ema3,
+            rel_ratio=rel_ratio,
+            rel_pop_ratio=rel_pop_ratio,
+            ev_cnt=ev_cnt,
+            tot_dur_sec=tot_dur_sec,
+            avg_dur_sec=avg_dur_sec,
+            max_dur_sec=max_dur_sec,
+            cluster_cnt=cluster_cnt,
+            night_cnt=night_cnt,
+            deep_night_cnt=deep_night_cnt,
+            rest_int_cnt=rest_int_cnt,
+            final_streak=0,
+        )
         return BehaviorCEvalResult(
             c_level="C0",
             c_idx=0,
-            c_value=round(min(28.0, 12.0 * p1 + 22.0 * p2), 1),
+            c_value=c_val_learn,
             is_red_flag=False,
-            probabilities=(round(p0, 4), round(p1, 4), round(p2, 4)),
+            probabilities=probs_r,
+            reason_brief=brief,
+            reason_detail=detail,
             quality_tier=qt,
             data_quality=dq,
             wear_minutes=wear_minutes_i,
@@ -565,13 +786,14 @@ def evaluate_daily_c_score(
             consec_abnormal=0,
             is_abnormal=False,
             alert_level=0,
-            alert_reason=f"个体行为基线学习中（{total_green}/3绿灯天，排除新戴项圈适应期干扰）",
+            alert_reason=brief,
             features=feats,
             model_version=model_ver,
         )
 
     if qt == "yellow" and c_idx == 1 and p1 < 0.50 and rel_ratio < 2.0:
         c_idx = 0
+        decision_tag = "yellow_suppressed_c0"
 
     c_level = C_LEVEL_NAMES[c_idx]
     is_abnormal = c_idx >= 1
@@ -593,39 +815,46 @@ def evaluate_daily_c_score(
         c_val = min(100.0, max(50.0, 50.0 + 45.0 * max(p2, min(1.0, (rel_ratio - 1.5) / 3.0))))
         alert_level = 3 if final_streak >= 5 else 2
 
-    reasons: list[str] = []
-    if c_idx >= 1:
-        if deep_night_cnt >= 2 or feats["deep_night_rate"] >= 0.6:
-            reasons.append(f"凌晨深睡抓挠{deep_night_cnt}次")
-        if rest_int_cnt >= 2:
-            reasons.append(f"打断睡眠/静息{rest_int_cnt}次")
-        if rel_ratio >= 1.6:
-            reasons.append(f"较自身基线升高{rel_ratio:.1f}倍({rate:.2f}次/h)")
-        elif feats["rel_pop_ratio"] >= 1.8:
-            reasons.append(f"高于健康犬均值{feats['rel_pop_ratio']:.1f}倍({rate:.2f}次/h)")
-        if cluster_cnt >= 3:
-            reasons.append(f"密集簇发抓挠{cluster_cnt}次")
-        if max_dur_sec >= 25.0:
-            reasons.append(f"单次最长{max_dur_sec:.0f}秒")
-        if final_streak >= 2:
-            reasons.append(f"连续{final_streak}天偏高")
-        if qt == "yellow":
-            reasons.append(f"半天佩戴({wear_h:.1f}h)单向预警")
-        prefix = f"{c_level} {C_LEVEL_LABELS_ZH[c_idx]}"
-        alert_reason = f"{prefix}：" + ("、".join(reasons[:4]) if reasons else f"硬件行为风险分 {c_val:.1f}")
-    else:
-        alert_reason = (
-            f"半天佩戴({wear_h:.1f}h)观察中，暂未见明显异常且不计入个体基线"
-            if qt == "yellow"
-            else None
-        )
+    c_val_r = round(c_val, 1)
+    probs_r = (round(p0, 4), round(p1, 4), round(p2, 4))
+    brief, detail = _build_c_explanations(
+        decision_tag=decision_tag,
+        c_level=c_level,
+        c_idx=c_idx,
+        c_value=c_val_r,
+        is_red_flag=is_red_flag,
+        probs=probs_r,
+        qt=qt,
+        wear_minutes=wear_minutes_i,
+        wear_h=wear_h,
+        phase=phase,
+        n_g30=n_g30,
+        total_green=total_green,
+        base_rate=base_rate,
+        rate=rate,
+        ema3=ema3,
+        rel_ratio=rel_ratio,
+        rel_pop_ratio=rel_pop_ratio,
+        ev_cnt=ev_cnt,
+        tot_dur_sec=tot_dur_sec,
+        avg_dur_sec=avg_dur_sec,
+        max_dur_sec=max_dur_sec,
+        cluster_cnt=cluster_cnt,
+        night_cnt=night_cnt,
+        deep_night_cnt=deep_night_cnt,
+        rest_int_cnt=rest_int_cnt,
+        final_streak=final_streak,
+    )
+    alert_reason = brief if (is_abnormal or qt == "yellow") else None
 
     return BehaviorCEvalResult(
         c_level=c_level,
         c_idx=c_idx,
-        c_value=round(c_val, 1),
+        c_value=c_val_r,
         is_red_flag=is_red_flag,
-        probabilities=(round(p0, 4), round(p1, 4), round(p2, 4)),
+        probabilities=probs_r,
+        reason_brief=brief,
+        reason_detail=detail,
         quality_tier=qt,
         data_quality=dq,
         wear_minutes=wear_minutes_i,
@@ -651,6 +880,5 @@ def evaluate_daily_c_score(
     )
 
 
-# 兼容别名
 SkinEvalResult = BehaviorCEvalResult
 evaluate_daily_skin = evaluate_daily_c_score

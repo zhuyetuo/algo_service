@@ -252,6 +252,8 @@ _ASSESS_C_COLS = [
     ("p_c0", "DECIMAL(6,4) DEFAULT 1.0000"),
     ("p_c1", "DECIMAL(6,4) DEFAULT 0.0000"),
     ("p_c2", "DECIMAL(6,4) DEFAULT 0.0000"),
+    ("reason_brief", "VARCHAR(512) DEFAULT ''"),
+    ("reason_detail", "TEXT DEFAULT NULL"),
     ("quality_tier", "VARCHAR(12) DEFAULT 'green'"),
     ("scratch_per_h", "DECIMAL(10,4) DEFAULT 0.0000"),
     ("baseline_rate_per_h", "DECIMAL(10,4) DEFAULT 0.6500"),
@@ -306,6 +308,8 @@ async def _ensure_assessment_table(db: AsyncSession, device_id: int) -> str:
             p_c0                DECIMAL(6,4)  DEFAULT 1.0000,
             p_c1                DECIMAL(6,4)  DEFAULT 0.0000,
             p_c2                DECIMAL(6,4)  DEFAULT 0.0000,
+            reason_brief        VARCHAR(512)  DEFAULT '',
+            reason_detail       TEXT          DEFAULT NULL,
             quality_tier        VARCHAR(12)   DEFAULT 'green',
             scratch_per_h       DECIMAL(10,4) DEFAULT 0.0000,
             baseline_rate_per_h DECIMAL(10,4) DEFAULT 0.6500,
@@ -493,7 +497,8 @@ async def assess_device(
             wpeb_score,
             s1_score, s2_score, s3_score, s4_score, s5_score, s6_score,
             total_score, health_level,
-            c_level, c_value, is_red_flag, p_c0, p_c1, p_c2, quality_tier,
+            c_level, c_value, is_red_flag, p_c0, p_c1, p_c2,
+            reason_brief, reason_detail, quality_tier,
             scratch_per_h, baseline_rate_per_h, model_version,
             created_at, updated_at
         ) VALUES (
@@ -510,7 +515,8 @@ async def assess_device(
             :wpeb_score,
             :dim1_score, :dim2_score, :dim3_score, 0.0, 0.0, 0.0,
             :total_score, :health_level,
-            :c_level, :c_value, :is_red_flag, :p_c0, :p_c1, :p_c2, :quality_tier,
+            :c_level, :c_value, :is_red_flag, :p_c0, :p_c1, :p_c2,
+            :reason_brief, :reason_detail, :quality_tier,
             :scratch_per_h, :baseline_rate_per_h, :model_version,
             :now_ms, :now_ms
         )
@@ -546,6 +552,8 @@ async def assess_device(
             p_c0                = VALUES(p_c0),
             p_c1                = VALUES(p_c1),
             p_c2                = VALUES(p_c2),
+            reason_brief        = VALUES(reason_brief),
+            reason_detail       = VALUES(reason_detail),
             quality_tier        = VALUES(quality_tier),
             scratch_per_h       = VALUES(scratch_per_h),
             baseline_rate_per_h = VALUES(baseline_rate_per_h),
@@ -585,6 +593,8 @@ async def assess_device(
         "p_c0":                res.probabilities[0],
         "p_c1":                res.probabilities[1],
         "p_c2":                res.probabilities[2],
+        "reason_brief":        res.reason_brief,
+        "reason_detail":       res.reason_detail,
         "quality_tier":        res.quality_tier,
         "scratch_per_h":       res.scratch_per_h,
         "baseline_rate_per_h": res.baseline_rate_per_h,
@@ -692,6 +702,7 @@ async def _write_petos_c_assessment(
             INSERT INTO `{settings.biz_schema}`.`algo_skin_assessment` (
                 device_id, pet_id, bind_id, stat_date, stat_date_ts, user_timezone,
                 c_level, c_idx, c_value, is_red_flag, p_c0, p_c1, p_c2,
+                reason_brief, reason_detail,
                 alert_level, is_abnormal, alert_reason,
                 quality_tier, data_quality, wear_minutes,
                 scratch_count, scratch_duration_sec, scratch_max_dur_sec,
@@ -702,6 +713,7 @@ async def _write_petos_c_assessment(
             ) VALUES (
                 :device_id, :pet_id, :bind_id, :stat_date, :stat_date_ts, :user_timezone,
                 :c_level, :c_idx, :c_value, :is_red_flag, :p_c0, :p_c1, :p_c2,
+                :reason_brief, :reason_detail,
                 :alert_level, :is_abnormal, :alert_reason,
                 :quality_tier, :data_quality, :wear_minutes,
                 :scratch_count, :scratch_duration_sec, :scratch_max_dur_sec,
@@ -722,6 +734,8 @@ async def _write_petos_c_assessment(
                 p_c0                 = VALUES(p_c0),
                 p_c1                 = VALUES(p_c1),
                 p_c2                 = VALUES(p_c2),
+                reason_brief         = VALUES(reason_brief),
+                reason_detail        = VALUES(reason_detail),
                 alert_level          = VALUES(alert_level),
                 is_abnormal          = VALUES(is_abnormal),
                 alert_reason         = VALUES(alert_reason),
@@ -758,6 +772,8 @@ async def _write_petos_c_assessment(
             "p_c0":                 res.probabilities[0],
             "p_c1":                 res.probabilities[1],
             "p_c2":                 res.probabilities[2],
+            "reason_brief":         res.reason_brief,
+            "reason_detail":        res.reason_detail,
             "alert_level":          res.alert_level,
             "is_abnormal":          int(res.is_abnormal),
             "alert_reason":         res.alert_reason,
@@ -806,6 +822,8 @@ async def _write_petos_c_score(
             "quality_tier": res.quality_tier,
             "scratch_per_h": res.scratch_per_h,
             "baseline_rate_per_h": res.baseline_rate_per_h,
+            "reason_brief": res.reason_brief,
+            "reason_detail": res.reason_detail,
             "alert_reason": res.alert_reason,
         }, ensure_ascii=False)
         await db.execute(text(f"""
@@ -994,6 +1012,8 @@ class AssessmentReport(BaseModel):
     c_value: float = 0.0          # 核心输出：0~100 硬件行为C评分
     is_red_flag: bool = False     # 核心输出：红旗标记
     probabilities: list[float] = Field(default_factory=lambda: [1.0, 0.0, 0.0])  # [p_c0, p_c1, p_c2]
+    reason_brief: str = ""        # 核心输出1：简单说明为什么判定为当前C结果
+    reason_detail: str = ""       # 核心输出2：更加详细的分维度解释说明
     quality_tier: str = "green"
     data_quality: int = 0
     wear_minutes: int = 0
@@ -1069,6 +1089,7 @@ async def get_report(
                d.total_score, d.health_level,
                d.c_level, d.c_value, d.is_red_flag,
                d.p_c0, d.p_c1, d.p_c2,
+               d.reason_brief, d.reason_detail,
                d.quality_tier, d.data_quality, d.wear_minutes,
                d.scratch_per_h, d.baseline_rate_per_h, d.model_version
         FROM   {a_tbl} d
@@ -1100,6 +1121,8 @@ async def get_report(
             float(row.p_c1 if row.p_c1 is not None else 0.0),
             float(row.p_c2 if row.p_c2 is not None else 0.0),
         ],
+        reason_brief=str(row.reason_brief or row.alert_reason or ""),
+        reason_detail=str(row.reason_detail or row.reason_brief or row.alert_reason or ""),
         quality_tier=str(row.quality_tier or ("red" if int(row.data_quality or 0) == 1 else "green")),
         data_quality=int(row.data_quality or 0),
         wear_minutes=int(row.wear_minutes or 0),
@@ -1185,6 +1208,8 @@ async def evaluate_events_stateless(req: StatelessEvalRequest):
         "p_c0": res.probabilities[0],
         "p_c1": res.probabilities[1],
         "p_c2": res.probabilities[2],
+        "reason_brief": res.reason_brief,
+        "reason_detail": res.reason_detail,
         "alert_level": res.alert_level,
         "is_abnormal": res.is_abnormal,
         "alert_reason": res.alert_reason,

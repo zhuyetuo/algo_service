@@ -92,6 +92,8 @@ class TestBehaviorCEnsembleAndEvaluation:
         assert res.is_abnormal is False
         assert res.alert_level == 0
         assert res.consec_abnormal == 2
+        assert "佩戴不足" in res.reason_brief
+        assert "【评估结论】" in res.reason_detail and "【判定依据】" in res.reason_detail
 
     def test_healthy_green_day_c0_vs_severe_flare_day_c2(self):
         """满基线后：低频健康日输出 C0，高频簇发+深夜打断睡眠狂挠日输出 C2（不含任何 S 等级字段）。"""
@@ -113,6 +115,8 @@ class TestBehaviorCEnsembleAndEvaluation:
         assert res_ok.alert_level == 0
         assert res_ok.c_value < 30.0
         assert not hasattr(res_ok, "skin_tier")
+        assert res_ok.reason_brief.startswith("C0 ")
+        assert "【评估结论】" in res_ok.reason_detail and "【频次与时长】" in res_ok.reason_detail
 
         evs_flare = [
             (DAY0, DAY0 + 8 * HOUR, 2, 0.95),
@@ -129,6 +133,8 @@ class TestBehaviorCEnsembleAndEvaluation:
         assert res_flare.alert_level >= 2
         assert res_flare.c_value >= 50.0
         assert res_flare.alert_reason.startswith("C2 ")
+        assert res_flare.reason_brief.startswith("C2 ")
+        assert "【簇发与睡眠影响】" in res_flare.reason_detail and "【判定依据】" in res_flare.reason_detail
 
     def test_collar_adaptation_spike_stripping_and_yellow_non_pollution(self):
         hist = [
@@ -184,6 +190,8 @@ class TestShieldedInferenceAndStatelessCEndpoints:
                 body = ev_resp.json()
                 assert body["c_level"] == "C0"
                 assert "skin_tier" not in body
+                assert body["reason_brief"].startswith("C0 ")
+                assert "【判定依据】" in body["reason_detail"]
                 assert body["quality_tier"] == "green"
                 assert body["wear_minutes"] == 960
                 assert "16feat" in body["model_version"]

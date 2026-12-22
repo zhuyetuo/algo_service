@@ -32,9 +32,11 @@ CREATE TABLE IF NOT EXISTS `{biz}`.`algo_skin_assessment` (
     `p_c0`                  DECIMAL(6,4)    NOT NULL DEFAULT 1.0000 COMMENT 'C0预测概率',
     `p_c1`                  DECIMAL(6,4)    NOT NULL DEFAULT 0.0000 COMMENT 'C1预测概率',
     `p_c2`                  DECIMAL(6,4)    NOT NULL DEFAULT 0.0000 COMMENT 'C2预测概率',
+    `reason_brief`          VARCHAR(512)    NOT NULL DEFAULT '' COMMENT '简短说明：一句话解释为什么判定为当前C结果',
+    `reason_detail`         TEXT            DEFAULT NULL COMMENT '详细解释说明：结论概率、佩戴与基线、频次时长、簇发与睡眠影响及判定依据',
     `alert_level`           TINYINT         NOT NULL DEFAULT 0 COMMENT '行为异常强度：0=C0正常, 1=C1轻度异常, 2=C2明显异常, 3=C2连续高风险',
     `is_abnormal`           TINYINT(1)      NOT NULL DEFAULT 0 COMMENT '行为是否异常(C1/C2)',
-    `alert_reason`          VARCHAR(512)    DEFAULT NULL COMMENT '可解释C评分结论与触发依据',
+    `alert_reason`          VARCHAR(512)    DEFAULT NULL COMMENT '兼容旧告警文案字段',
     `quality_tier`          VARCHAR(12)     NOT NULL DEFAULT 'red' COMMENT '佩戴质量档位：green(>=12h)/yellow(4-12h)/red(<4h)',
     `data_quality`          TINYINT         NOT NULL DEFAULT 1 COMMENT '0=绿灯有效天, 2=黄灯半天佩戴, 1=红灯佩戴不足',
     `wear_minutes`          INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '有效佩戴时长(分钟)',
@@ -60,7 +62,7 @@ CREATE TABLE IF NOT EXISTS `{biz}`.`algo_skin_assessment` (
     UNIQUE KEY `uk_algo_skin_device_date` (`device_id`, `stat_date`),
     KEY `idx_algo_skin_pet_date` (`pet_id`, `stat_date`),
     KEY `idx_algo_skin_clevel_date` (`stat_date`, `c_level`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='纯项圈端侧行为驱动·每日硬件行为C评分评估表（输出C0/C1/C2，供后端结合判定S）'
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='纯项圈端侧行为驱动·每日硬件行为C评分评估表（输出C0/C1/C2与双层解释，供后端结合判定S）'
 """
 
 
@@ -72,21 +74,17 @@ async def ensure_petos_cscore_table(conn_or_session) -> None:
         WHERE TABLE_SCHEMA = :biz AND TABLE_NAME = 'algo_skin_assessment'
     """), {"biz": biz})).fetchall()
     cols = {r[0] for r in cols_rows}
-    # 若存在旧版 S 命名列则自动在线迁移为纯 C 命名列
-    if "skin_tier" in cols:
-        if "c_idx" not in cols:
-            await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` CHANGE COLUMN `tier_idx` `c_idx` TINYINT NOT NULL DEFAULT 0 COMMENT 'C等级枚举：0=C0, 1=C1, 2=C2'"))
-        if "c_value" not in cols and "behavior_c_score" in cols:
-            await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` CHANGE COLUMN `behavior_c_score` `c_value` DECIMAL(8,2) NOT NULL DEFAULT 0.00 COMMENT '硬件行为C评分(0-100)'"))
-        if "is_red_flag" not in cols:
-            await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` ADD COLUMN `is_red_flag` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否触发红旗强异常信号' AFTER `c_value`"))
-        if "p_c0" not in cols and "p_s0" in cols:
-            await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` CHANGE COLUMN `p_s0` `p_c0` DECIMAL(6,4) NOT NULL DEFAULT 1.0000 COMMENT 'C0预测概率'"))
-        if "p_c1" not in cols and "p_s1" in cols:
-            await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` CHANGE COLUMN `p_s1` `p_c1` DECIMAL(6,4) NOT NULL DEFAULT 0.0000 COMMENT 'C1预测概率'"))
-        if "p_c2" not in cols and "p_s2" in cols:
-            await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` CHANGE COLUMN `p_s2` `p_c2` DECIMAL(6,4) NOT NULL DEFAULT 0.0000 COMMENT 'C2预测概率'"))
-        await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` DROP COLUMN `skin_tier`"))
+
+    if "reason_brief" not in cols:
+        await conn_or_session.execute(text(
+            f"ALTER TABLE `{biz}`.`algo_skin_assessment` ADD COLUMN `reason_brief` VARCHAR(512) NOT NULL DEFAULT '' "
+            "COMMENT '简短说明：一句话解释为什么判定为当前C结果' AFTER `p_c2`"
+        ))
+    if "reason_detail" not in cols:
+        await conn_or_session.execute(text(
+            f"ALTER TABLE `{biz}`.`algo_skin_assessment` ADD COLUMN `reason_detail` TEXT DEFAULT NULL "
+            "COMMENT '详细解释说明：结论概率、佩戴与基线、频次时长、簇发与睡眠影响及判定依据' AFTER `reason_brief`"
+        ))
 
 
 async def init_db():
