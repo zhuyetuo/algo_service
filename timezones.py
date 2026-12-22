@@ -125,6 +125,8 @@ def canonical_name(tz_name: str | None, default: str = "UTC") -> str:
 
 
 def _try_iana(name: str):
+    if name.strip().upper() in ("UTC", "ETC/UTC", "GMT", "ETC/GMT", "Z"):
+        return dt_tz.utc
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError, OSError):

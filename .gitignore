@@ -225,3 +225,5 @@ weights/*.pkl
 
 # 训练生成的中间数据
 train/data/
+
+logs/

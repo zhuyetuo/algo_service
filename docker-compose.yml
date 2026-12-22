@@ -10,33 +10,29 @@ services:
     ports:
       - "8000:8000"
     environment:
+      - TZ=${TZ:-Asia/Shanghai}
       - DB_HOST=${DB_HOST:-192.168.33.253}
       - DB_PORT=${DB_PORT:-30100}
       - DB_NAME=${DB_NAME:-algo}
       - DB_USER=${DB_USER:-root}
       - DB_PASSWORD=${DB_PASSWORD:-Hicc-pet-mysql-2026}
       - BIZ_SCHEMA=${BIZ_SCHEMA:-hiccpet_petos}
+      - PG_SCHEMA_BEHAVIOR=${PG_SCHEMA_BEHAVIOR:-pet_dog_behavior}
+      - PG_SCHEMA_ASSESSMENT=${PG_SCHEMA_ASSESSMENT:-pet_dog_skin_assessment}
+      - PG_SCHEMA_DAILY_SUMMARY=${PG_SCHEMA_DAILY_SUMMARY:-pet_dog_daily_summary}
+      - PG_SCHEMA_BASELINE=${PG_SCHEMA_BASELINE:-pet_dog_scratch_baseline}
       - LOG_LEVEL=${LOG_LEVEL:-info}
-      - IMU_SAMPLE_RATE=${IMU_SAMPLE_RATE:-25}
-      - WINDOW_SECONDS=${WINDOW_SECONDS:-2.0}
-      - WINDOW_OVERLAP=${WINDOW_OVERLAP:-0.5}
-      - CONFIDENCE_THRESHOLD=${CONFIDENCE_THRESHOLD:-0.0}
-      - SMOOTH_WINDOW=${SMOOTH_WINDOW:-5}
-      - IMU_DEVICE_ACC_UNIT=${IMU_DEVICE_ACC_UNIT:-ms2}
-      - IMU_DEVICE_GYRO_UNIT=${IMU_DEVICE_GYRO_UNIT:-dps}
-      - IMU_MODEL_ACC_UNIT=${IMU_MODEL_ACC_UNIT:-ms2}
-      - IMU_MODEL_GYRO_UNIT=${IMU_MODEL_GYRO_UNIT:-dps}
-      - VERBOSE_INFERENCE=${VERBOSE_INFERENCE:-false}
-      - FETCH_INTERVAL_SEC=${FETCH_INTERVAL_SEC:-15}
-      - TD_HOST=${TD_HOST:-192.168.33.253}
-      - TD_PORT=${TD_PORT:-6041}
-      - TD_USER=${TD_USER:-root}
-      - TD_PASSWORD=${TD_PASSWORD:-taosdata}
-      - TD_DATABASE=${TD_DATABASE:-hiccpet_device}
-      - TD_SUPERTABLE=${TD_SUPERTABLE:-imu_data}
+      - ENABLE_SERVER_BEHAVIOR_INFERENCE=${ENABLE_SERVER_BEHAVIOR_INFERENCE:-false}
+      - ENABLE_TDENGINE_ENV_SYNC=${ENABLE_TDENGINE_ENV_SYNC:-false}
+      - DEVICE_SYNC_INTERVAL_SEC=${DEVICE_SYNC_INTERVAL_SEC:-600}
+      - SKIN_MODEL_PATH=${SKIN_MODEL_PATH:-weights/skin_ml/skin_v2_1215_ens.json}
+      - SKIN_POP_HEALTHY_RATE=${SKIN_POP_HEALTHY_RATE:-0.65}
+      - SKIN_GREEN_WEAR_MINUTES=${SKIN_GREEN_WEAR_MINUTES:-720}
+      - SKIN_YELLOW_WEAR_MINUTES=${SKIN_YELLOW_WEAR_MINUTES:-240}
+      - SKIN_WEAR_BRIDGE_GAP_MINUTES=${SKIN_WEAR_BRIDGE_GAP_MINUTES:-90}
+      - ENABLE_PETOS_SKIN_TABLE_WRITE=${ENABLE_PETOS_SKIN_TABLE_WRITE:-true}
+      - ENABLE_PETOS_C_SCORE_WRITE=${ENABLE_PETOS_C_SCORE_WRITE:-false}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - .:/app
-      - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
