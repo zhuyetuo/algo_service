@@ -1,20 +1,18 @@
-"""纯项圈皮肤健康评估引擎（16/19维特征 + XGBoost/GBDT/RF 三模型软投票融合 + 三档佩戴质量门控 + 30天因果个体基线）。
+"""纯项圈端侧行为驱动 · 硬件行为 C 评分评估引擎（输出 C0 / C1 / C2 + c_value + is_red_flag）。
 
-设计原则（与 smart-label 最新零泄漏皮肤评估模型 skin_1215 同源）：
-1. 纯端侧行为事件驱动：无需服务端拉取原始 IMU 波形或依赖 TDengine，仅凭端侧上报至
-   pet_dog_behavior.d_{device_id} 的行为事件（活动=1 / 睡觉=2 / 抓挠=3 / 松动=4 / 未佩戴=5）
-   即可完整计算 16 维核心特征（若额外传入 m2_acc / m30_acc / m60_acc 则自动切换 19 维融合模型）；
-2. 端侧重叠区间求并与静息空档桥接：自动处理抓挠事件嵌套在活动/睡眠段内部的重叠去重，以及离散片段间
-   <= 90 分钟的佩戴桥接，避免佩戴时长翻倍或漏计；
-3. 抗蓝牙断联三档门控：
-   - 绿灯 (>=12h)：正常输出 S0/S1/S2，并纳入 30 天个体绿灯基线；
-   - 黄灯 (4~12h)：单向高置信预警（仅 S1/S2 告警，S0 标记观察且绝不污染个体基线）；
+职责边界说明：
+- 算法侧仅负责基于项圈端侧行为事件（活动=1 / 睡觉=2 / 抓挠=3 / 松动=4 / 未佩戴=5）评估硬件行为等级
+  **C0 / C1 / C2**、行为风险分 **c_value (0~100)** 与红旗信号 **is_red_flag**；
+- 综合皮肤协议状态（S 等级）由后端结合本算法输出的 C 等级、宠主问卷及复查状态综合判定，算法侧不输出 S 等级。
+
+核心机制：
+1. 16/19 维特征 + XGBoost/GBDT/RF 三模型软投票融合（JSON 树纯 NumPy 推理，无 pickle 版本依赖）；
+2. 端侧嵌套抓挠区间求并去重 + <=90min 静息佩戴空档桥接；
+3. 抗蓝牙断联三档佩戴门控：
+   - 绿灯 (>=12h)：正常输出 C0/C1/C2，并纳入 30 天个体绿灯基线；
+   - 黄灯 (4~12h)：半天佩戴单向高置信预警（仅高把握 C1/C2 预警，C0 仅观察且绝不污染个体基线）；
    - 红灯 (<4h)  ：有效佩戴不足，跳过评估、不误报、原样保留连抓天数；
-4. 冷启动与个体基线：
-   - 新戴第 1~2 绿灯天处于项圈适应期（除非极端红旗狂挠，否则仅学习基线不出误报）；
-   - 满 5 绿灯天自动剥离前 1~2 天高于稳态 1.5x 的项圈不适应尖峰；
-   - 1~6 绿灯天对群体健康先验（0.65 次/h）做经验贝叶斯收缩，>=7 天完全使用个体 30 天中位数基线；
-5. 零 pickle 脆弱性：使用 JSON 树结构 + 纯 NumPy 推理，跨 Python / scikit-learn 版本逐位一致（误差 <6e-8）。
+4. 冷启动与个体基线：前 1~2 绿灯天适应期保护、满 5 绿灯天自动剥离新戴项圈不适应尖峰、经验贝叶斯收缩。
 """
 from __future__ import annotations
 
@@ -31,9 +29,8 @@ from modules.assessment.queries import summarize_day_behavior_intervals
 from modules.inference.labels import BehaviorLabel
 from timezones import resolve as resolve_tz
 
-TIER_NAMES = {0: "S0", 1: "S1", 2: "S2"}
-TIER_LABELS_ZH = {0: "正常", 1: "轻度留意", 2: "建议看兽医"}
-C_LEVEL_MAP = {0: "C0", 1: "C1", 2: "C2"}
+C_LEVEL_NAMES = {0: "C0", 1: "C1", 2: "C2"}
+C_LEVEL_LABELS_ZH = {0: "行为正常", 1: "行为轻度异常", 2: "行为明显异常"}
 
 FEATURE_KEYS_16 = [
     "scratch_per_h",
@@ -79,7 +76,7 @@ def load_skin_ensemble(raw_path: str | None = None) -> dict:
         if _BUNDLE_CACHE is not None and _BUNDLE_PATH_LOADED == p_str:
             return _BUNDLE_CACHE
         if not p.is_file():
-            raise FileNotFoundError(f"皮肤评估模型权重不存在: {p}")
+            raise FileNotFoundError(f"行为C评分评估模型权重不存在: {p}")
         data = json.loads(p.read_text(encoding="utf-8"))
         _BUNDLE_CACHE = data
         _BUNDLE_PATH_LOADED = p_str
@@ -93,6 +90,7 @@ def get_skin_ensemble_status() -> dict:
         models = list((b.get("models") or {}).keys())
         return {
             "available": True,
+            "output_domain": "C0/C1/C2",
             "version": b.get("version", "unknown"),
             "variants": models,
             "path": str(p),
@@ -100,6 +98,7 @@ def get_skin_ensemble_status() -> dict:
     except Exception as e:
         return {
             "available": False,
+            "output_domain": "C0/C1/C2",
             "error": str(e),
             "path": str(p),
         }
@@ -143,8 +142,8 @@ def _eval_xgb_tree(node_d: dict, x_1d: np.ndarray, fmap: dict[str, int]) -> floa
     return float(node_d["leaf"])
 
 
-def predict_skin_proba_single(features: dict[str, float], bundle: dict | None = None) -> tuple[np.ndarray, str]:
-    """根据特征字典执行 16 维或 19 维三模型融合推理，返回 ([p_s0, p_s1, p_s2], variant_used)。"""
+def predict_c_proba_single(features: dict[str, float], bundle: dict | None = None) -> tuple[np.ndarray, str]:
+    """根据特征字典执行 16 维或 19 维三模型融合推理，返回 ([p_c0, p_c1, p_c2], variant_used)。"""
     b = bundle or load_skin_ensemble()
     has_mxacc = any(float(features.get(k) or 0.0) > 1e-6 for k in ("m2_acc", "m30_acc", "m60_acc"))
     variant = "19feat" if (has_mxacc and "19feat" in b["models"]) else "16feat"
@@ -181,7 +180,11 @@ def predict_skin_proba_single(features: dict[str, float], bundle: dict | None = 
     p_rf /= max(1, len(m_dict["rf"]["trees"]))
 
     p_ens = (w_xgb * p_xgb + w_gbdt * p_gbdt + w_rf * p_rf) / (w_xgb + w_gbdt + w_rf)
-    return p_ens.astype(np.float64), f"{b.get('version', 'skin_v2')}:{variant}"
+    return p_ens.astype(np.float64), f"{b.get('version', 'cscore_v2')}:{variant}"
+
+
+# 保留函数别名兼容调用
+predict_skin_proba_single = predict_c_proba_single
 
 
 # ---------------------------------------------------------------------------
@@ -304,11 +307,12 @@ def _overlap_ms(intervals: list[tuple[int, int]], windows: list[tuple[int, int]]
 
 
 @dataclass
-class SkinEvalResult:
-    skin_tier: str                 # "S0" / "S1" / "S2"
-    tier_idx: int                  # 0 / 1 / 2
-    c_level: str                   # "C0" / "C1" / "C2"
-    probabilities: tuple[float, float, float]
+class BehaviorCEvalResult:
+    c_level: str                   # "C0" / "C1" / "C2"（硬件行为评估输出，不涉足后端 S 等级）
+    c_idx: int                     # 0=C0 / 1=C1 / 2=C2
+    c_value: float                 # 0~100 硬件行为风险评分（<30 C0, 30~49.9 C1, >=50 C2）
+    is_red_flag: bool              # 是否触发强红旗信号（如单次>=60s狂挠、相对基线>=3x高频发作等）
+    probabilities: tuple[float, float, float]  # (p_c0, p_c1, p_c2)
     quality_tier: str              # "green" / "yellow" / "red"
     data_quality: int              # 0=绿, 2=黄, 1=红
     wear_minutes: int
@@ -327,23 +331,22 @@ class SkinEvalResult:
     rest_interrupt_count: int
     consec_abnormal: int
     is_abnormal: bool
-    alert_level: int               # 0=正常, 1=轻度留意(S1), 2=建议看兽医(S2), 3=连续重度紧急
+    alert_level: int               # 0=C0正常, 1=C1轻度异常, 2=C2明显异常, 3=C2连续多日高风险
     alert_reason: str | None
-    behavior_c_score: float        # 0~100 纯行为皮肤风险分（<30 S0, 30~49.9 S1, >=50 S2）
     features: dict[str, float]
     model_version: str
 
 
-def evaluate_daily_skin(
+def evaluate_daily_c_score(
     behavior_events: list[tuple[int, int, int, float]],
     stat_date_ts: int,
     user_timezone: str | None = None,
     history: list[HistoricalDayPoint] | None = None,
     mxacc: dict[str, float] | None = None,
     max_bridge_gap_minutes: int | None = None,
-) -> SkinEvalResult:
-    """输入行为事件 [(ts_start_ms, ts_end_ms, behavior_code, confidence), ...] 与历史记录，
-    输出完整 S0/S1/S2 皮肤评估结果及兼容 MySQL 表的各项评分。
+) -> BehaviorCEvalResult:
+    """输入当日端侧行为事件 [(ts_start_ms, ts_end_ms, behavior_code, confidence), ...] 与历史记录，
+    输出完整硬件行为 C0/C1/C2 评估结果。
     """
     hist_sorted = sorted(
         [h for h in (history or []) if h.stat_date_ts < stat_date_ts],
@@ -453,10 +456,11 @@ def evaluate_daily_skin(
     if qt == "red":
         empty_feats = {k: 0.0 for k in FEATURE_KEYS_16}
         empty_feats["wear_ratio"] = wear_h / 24.0
-        return SkinEvalResult(
-            skin_tier="S0",
-            tier_idx=0,
+        return BehaviorCEvalResult(
             c_level="C0",
+            c_idx=0,
+            c_value=0.0,
+            is_red_flag=False,
             probabilities=(1.0, 0.0, 0.0),
             quality_tier="red",
             data_quality=1,
@@ -477,8 +481,7 @@ def evaluate_daily_skin(
             consec_abnormal=prev_streak,
             is_abnormal=False,
             alert_level=0,
-            alert_reason=f"有效佩戴时长不足4小时({wear_h:.1f}h)，跳过当日皮肤评估",
-            behavior_c_score=0.0,
+            alert_reason=f"有效佩戴时长不足4小时({wear_h:.1f}h)，跳过当日C评分评估",
             features=empty_feats,
             model_version="skip:red_wear_gate",
         )
@@ -517,27 +520,31 @@ def evaluate_daily_skin(
             if mxacc.get(k) is not None:
                 feats[k] = float(mxacc[k])
 
-    probs, model_ver = predict_skin_proba_single(feats)
+    probs, model_ver = predict_c_proba_single(feats)
     p0, p1, p2 = float(probs[0]), float(probs[1]), float(probs[2])
-    tier_idx = int(np.argmax(probs))
+    c_idx = int(np.argmax(probs))
 
-    if rate < 0.35 and dur_min < 0.75 and max_dur_sec < 18.0:
-        tier_idx = 0
-    elif (
+    red_flag_hit = (
         (rel_ratio >= 3.0 and rate >= 1.8 and dur_min >= 3.0)
         or (max_dur_sec >= 60.0 and rate >= 1.2)
-        or (streak >= 3 and (p2 >= 0.38 or rate >= 2.2))
-    ):
-        tier_idx = 2
-    elif tier_idx == 0 and rel_ratio >= 1.8 and rate >= 1.0 and streak >= 2:
-        tier_idx = 1
+        or (rest_int_cnt >= 3 and rate >= 1.5)
+    )
+
+    if rate < 0.35 and dur_min < 0.75 and max_dur_sec < 18.0:
+        c_idx = 0
+        red_flag_hit = False
+    elif red_flag_hit or (streak >= 3 and (p2 >= 0.38 or rate >= 2.2)):
+        c_idx = 2
+    elif c_idx == 0 and rel_ratio >= 1.8 and rate >= 1.0 and streak >= 2:
+        c_idx = 1
 
     extreme_cold_flare = (rate >= 3.5 and dur_min >= 5.0) or max_dur_sec >= 75.0
     if phase == 0 and not extreme_cold_flare:
-        return SkinEvalResult(
-            skin_tier="S0",
-            tier_idx=0,
+        return BehaviorCEvalResult(
             c_level="C0",
+            c_idx=0,
+            c_value=round(min(28.0, 12.0 * p1 + 22.0 * p2), 1),
+            is_red_flag=False,
             probabilities=(round(p0, 4), round(p1, 4), round(p2, 4)),
             quality_tier=qt,
             data_quality=dq,
@@ -558,18 +565,17 @@ def evaluate_daily_skin(
             consec_abnormal=0,
             is_abnormal=False,
             alert_level=0,
-            alert_reason=f"皮肤健康基线学习中（{total_green}/3绿灯天，排除新戴项圈适应期干扰）",
-            behavior_c_score=round(min(28.0, 12.0 * p1 + 22.0 * p2), 1),
+            alert_reason=f"个体行为基线学习中（{total_green}/3绿灯天，排除新戴项圈适应期干扰）",
             features=feats,
             model_version=model_ver,
         )
 
-    if qt == "yellow" and tier_idx == 1 and p1 < 0.50 and rel_ratio < 2.0:
-        tier_idx = 0
+    if qt == "yellow" and c_idx == 1 and p1 < 0.50 and rel_ratio < 2.0:
+        c_idx = 0
 
-    skin_tier = TIER_NAMES[tier_idx]
-    c_level = C_LEVEL_MAP[tier_idx]
-    is_abnormal = tier_idx >= 1
+    c_level = C_LEVEL_NAMES[c_idx]
+    is_abnormal = c_idx >= 1
+    is_red_flag = bool(c_idx == 2 and (red_flag_hit or p2 >= 0.65))
 
     if is_abnormal:
         final_streak = max(1, streak)
@@ -577,18 +583,18 @@ def evaluate_daily_skin(
         final_streak = prev_streak if qt == "yellow" else 0
 
     raw_risk = 38.0 * p1 + 82.0 * p2 + min(18.0, max(0.0, rel_ratio - 1.0) * 6.0)
-    if tier_idx == 0:
-        c_score = min(29.0, max(2.0, raw_risk * 0.55))
+    if c_idx == 0:
+        c_val = min(29.0, max(2.0, raw_risk * 0.55))
         alert_level = 0
-    elif tier_idx == 1:
-        c_score = min(49.0, max(30.0, 30.0 + 19.0 * max(p1, 0.5 * p2)))
+    elif c_idx == 1:
+        c_val = min(49.0, max(30.0, 30.0 + 19.0 * max(p1, 0.5 * p2)))
         alert_level = 1
     else:
-        c_score = min(100.0, max(50.0, 50.0 + 45.0 * max(p2, min(1.0, (rel_ratio - 1.5) / 3.0))))
+        c_val = min(100.0, max(50.0, 50.0 + 45.0 * max(p2, min(1.0, (rel_ratio - 1.5) / 3.0))))
         alert_level = 3 if final_streak >= 5 else 2
 
     reasons: list[str] = []
-    if tier_idx >= 1:
+    if c_idx >= 1:
         if deep_night_cnt >= 2 or feats["deep_night_rate"] >= 0.6:
             reasons.append(f"凌晨深睡抓挠{deep_night_cnt}次")
         if rest_int_cnt >= 2:
@@ -605,19 +611,20 @@ def evaluate_daily_skin(
             reasons.append(f"连续{final_streak}天偏高")
         if qt == "yellow":
             reasons.append(f"半天佩戴({wear_h:.1f}h)单向预警")
-        prefix = f"{skin_tier} {TIER_LABELS_ZH[tier_idx]}"
-        alert_reason = f"{prefix}：" + ("、".join(reasons[:4]) if reasons else f"模型综合评估风险分 {c_score:.1f}")
+        prefix = f"{c_level} {C_LEVEL_LABELS_ZH[c_idx]}"
+        alert_reason = f"{prefix}：" + ("、".join(reasons[:4]) if reasons else f"硬件行为风险分 {c_val:.1f}")
     else:
         alert_reason = (
-            f"半天佩戴({wear_h:.1f}h)观察中，暂未见明显异常且不计入健康基线"
+            f"半天佩戴({wear_h:.1f}h)观察中，暂未见明显异常且不计入个体基线"
             if qt == "yellow"
             else None
         )
 
-    return SkinEvalResult(
-        skin_tier=skin_tier,
-        tier_idx=tier_idx,
+    return BehaviorCEvalResult(
         c_level=c_level,
+        c_idx=c_idx,
+        c_value=round(c_val, 1),
+        is_red_flag=is_red_flag,
         probabilities=(round(p0, 4), round(p1, 4), round(p2, 4)),
         quality_tier=qt,
         data_quality=dq,
@@ -639,7 +646,11 @@ def evaluate_daily_skin(
         is_abnormal=is_abnormal,
         alert_level=alert_level,
         alert_reason=alert_reason,
-        behavior_c_score=round(c_score, 1),
         features=feats,
         model_version=model_ver,
     )
+
+
+# 兼容别名
+SkinEvalResult = BehaviorCEvalResult
+evaluate_daily_skin = evaluate_daily_c_score

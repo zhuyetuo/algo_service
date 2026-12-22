@@ -16,7 +16,7 @@ class Base(DeclarativeBase):
     pass
 
 
-PETOS_SKIN_TABLE_DDL = """
+PETOS_CSCORE_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS `{biz}`.`algo_skin_assessment` (
     `id`                    BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
     `device_id`             BIGINT UNSIGNED NOT NULL COMMENT '设备ID (device.id)',
@@ -25,16 +25,16 @@ CREATE TABLE IF NOT EXISTS `{biz}`.`algo_skin_assessment` (
     `stat_date`             DATE            NOT NULL COMMENT '统计日期（用户本地时区）',
     `stat_date_ts`          BIGINT          NOT NULL COMMENT '当地零点UTC毫秒时间戳',
     `user_timezone`         VARCHAR(64)     NOT NULL DEFAULT 'UTC' COMMENT '用户IANA时区',
-    `skin_tier`             VARCHAR(8)      NOT NULL DEFAULT 'S0' COMMENT '皮肤健康等级：S0=正常, S1=轻度留意, S2=建议看兽医',
-    `tier_idx`              TINYINT         NOT NULL DEFAULT 0 COMMENT '等级枚举：0=S0, 1=S1, 2=S2',
-    `p_s0`                  DECIMAL(6,4)    NOT NULL DEFAULT 1.0000 COMMENT 'S0预测概率',
-    `p_s1`                  DECIMAL(6,4)    NOT NULL DEFAULT 0.0000 COMMENT 'S1预测概率',
-    `p_s2`                  DECIMAL(6,4)    NOT NULL DEFAULT 0.0000 COMMENT 'S2预测概率',
-    `behavior_c_score`      DECIMAL(5,1)    NOT NULL DEFAULT 0.0 COMMENT '纯行为风险综合分(0-100)',
-    `c_level`               VARCHAR(4)      NOT NULL DEFAULT 'C0' COMMENT '对应C等级：C0/C1/C2',
-    `alert_level`           TINYINT         NOT NULL DEFAULT 0 COMMENT '告警等级：0=正常, 1=留意(S1), 2=建议就医(S2), 3=连续高风险',
-    `is_abnormal`           TINYINT(1)      NOT NULL DEFAULT 0 COMMENT '是否异常(S1/S2)',
-    `alert_reason`          VARCHAR(512)    DEFAULT NULL COMMENT '可解释评估结论与触发依据',
+    `c_level`               VARCHAR(4)      NOT NULL DEFAULT 'C0' COMMENT '硬件行为C等级：C0=正常, C1=轻度异常, C2=明显异常（供后端结合其他信号判定S）',
+    `c_idx`                 TINYINT         NOT NULL DEFAULT 0 COMMENT 'C等级枚举：0=C0, 1=C1, 2=C2',
+    `c_value`               DECIMAL(8,2)    NOT NULL DEFAULT 0.00 COMMENT '硬件行为C评分(0-100)',
+    `is_red_flag`           TINYINT(1)      NOT NULL DEFAULT 0 COMMENT '是否触发红旗强异常信号',
+    `p_c0`                  DECIMAL(6,4)    NOT NULL DEFAULT 1.0000 COMMENT 'C0预测概率',
+    `p_c1`                  DECIMAL(6,4)    NOT NULL DEFAULT 0.0000 COMMENT 'C1预测概率',
+    `p_c2`                  DECIMAL(6,4)    NOT NULL DEFAULT 0.0000 COMMENT 'C2预测概率',
+    `alert_level`           TINYINT         NOT NULL DEFAULT 0 COMMENT '行为异常强度：0=C0正常, 1=C1轻度异常, 2=C2明显异常, 3=C2连续高风险',
+    `is_abnormal`           TINYINT(1)      NOT NULL DEFAULT 0 COMMENT '行为是否异常(C1/C2)',
+    `alert_reason`          VARCHAR(512)    DEFAULT NULL COMMENT '可解释C评分结论与触发依据',
     `quality_tier`          VARCHAR(12)     NOT NULL DEFAULT 'red' COMMENT '佩戴质量档位：green(>=12h)/yellow(4-12h)/red(<4h)',
     `data_quality`          TINYINT         NOT NULL DEFAULT 1 COMMENT '0=绿灯有效天, 2=黄灯半天佩戴, 1=红灯佩戴不足',
     `wear_minutes`          INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '有效佩戴时长(分钟)',
@@ -59,9 +59,34 @@ CREATE TABLE IF NOT EXISTS `{biz}`.`algo_skin_assessment` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_algo_skin_device_date` (`device_id`, `stat_date`),
     KEY `idx_algo_skin_pet_date` (`pet_id`, `stat_date`),
-    KEY `idx_algo_skin_tier_date` (`stat_date`, `skin_tier`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='纯项圈端侧行为驱动·每日皮肤健康评估结果表'
+    KEY `idx_algo_skin_clevel_date` (`stat_date`, `c_level`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='纯项圈端侧行为驱动·每日硬件行为C评分评估表（输出C0/C1/C2，供后端结合判定S）'
 """
+
+
+async def ensure_petos_cscore_table(conn_or_session) -> None:
+    biz = settings.biz_schema
+    await conn_or_session.execute(text(PETOS_CSCORE_TABLE_DDL.format(biz=biz)))
+    cols_rows = (await conn_or_session.execute(text("""
+        SELECT COLUMN_NAME FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = :biz AND TABLE_NAME = 'algo_skin_assessment'
+    """), {"biz": biz})).fetchall()
+    cols = {r[0] for r in cols_rows}
+    # 若存在旧版 S 命名列则自动在线迁移为纯 C 命名列
+    if "skin_tier" in cols:
+        if "c_idx" not in cols:
+            await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` CHANGE COLUMN `tier_idx` `c_idx` TINYINT NOT NULL DEFAULT 0 COMMENT 'C等级枚举：0=C0, 1=C1, 2=C2'"))
+        if "c_value" not in cols and "behavior_c_score" in cols:
+            await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` CHANGE COLUMN `behavior_c_score` `c_value` DECIMAL(8,2) NOT NULL DEFAULT 0.00 COMMENT '硬件行为C评分(0-100)'"))
+        if "is_red_flag" not in cols:
+            await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` ADD COLUMN `is_red_flag` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否触发红旗强异常信号' AFTER `c_value`"))
+        if "p_c0" not in cols and "p_s0" in cols:
+            await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` CHANGE COLUMN `p_s0` `p_c0` DECIMAL(6,4) NOT NULL DEFAULT 1.0000 COMMENT 'C0预测概率'"))
+        if "p_c1" not in cols and "p_s1" in cols:
+            await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` CHANGE COLUMN `p_s1` `p_c1` DECIMAL(6,4) NOT NULL DEFAULT 0.0000 COMMENT 'C1预测概率'"))
+        if "p_c2" not in cols and "p_s2" in cols:
+            await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` CHANGE COLUMN `p_s2` `p_c2` DECIMAL(6,4) NOT NULL DEFAULT 0.0000 COMMENT 'C2预测概率'"))
+        await conn_or_session.execute(text(f"ALTER TABLE `{biz}`.`algo_skin_assessment` DROP COLUMN `skin_tier`"))
 
 
 async def init_db():
@@ -143,7 +168,7 @@ async def init_db():
                 SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = :biz
             """), {"biz": settings.biz_schema})).scalar()
             if biz_exists:
-                await conn.execute(text(PETOS_SKIN_TABLE_DDL.format(biz=settings.biz_schema)))
+                await ensure_petos_cscore_table(conn)
 
 
 async def close_db():

@@ -1,16 +1,10 @@
 """
-每日皮肤健康评估模块（已升级至最新纯项圈端侧行为驱动 16/19 维三模型融合评估算法）。
+每日硬件行为 C 评分评估模块（16/19 维三模型融合评估算法，输出 C0 / C1 / C2 + c_value + is_red_flag）。
 
-核心数据流：
-1. 读取端侧行为识别结果：pet_dog_behavior.d_{device_id}
-   （behavior: 1=活动, 2=睡觉, 3=抓挠, 4=松动, 5=未佩戴；支持嵌套重叠去重与 <=90min 佩戴空档桥接）
-2. 自动构建近 35 天因果历史轨迹（优先合并已有评估记录与行为表历史天，无需人工回填即可冷启动或接续 30 天绿灯基线）
-3. 执行 16/19 维特征提取 + XGBoost/GBDT/RF 软投票融合推理 + 三档佩戴质量门控（绿>=12h / 黄4~12h / 红<4h）
-4. 结果落库：
-   - 业务主库统一表：hiccpet_petos.algo_skin_assessment（供后端按 pet_id / device_id + stat_date 直接读取）
-   - 算法分设备评估表：pet_dog_skin_assessment.d_{device_id}（兼容旧接口与新 ML 字段）
-   - 算法分设备日汇总表：pet_dog_daily_summary.d_{device_id}
-   - 个体抓挠基线表：pet_dog_scratch_baseline.pet_skin_baseline
+职责边界：
+- 算法侧仅基于端侧上报的行为事件（pet_dog_behavior.d_{device_id}）输出硬件行为等级 C0 / C1 / C2、
+  C 评分 c_value (0~100) 与红旗标记 is_red_flag；
+- 综合皮肤等级 S 由后端结合 C 等级及其他维度（问卷、复查等）判定，本服务不输出 S 等级。
 """
 from __future__ import annotations
 
@@ -26,12 +20,12 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
-from db.client import AsyncSessionLocal, PETOS_SKIN_TABLE_DDL, get_session
+from db.client import AsyncSessionLocal, ensure_petos_cscore_table, get_session
 from modules.assessment.queries import summarize_day_behavior_intervals
 from modules.assessment.skin_ml import (
+    BehaviorCEvalResult,
     HistoricalDayPoint,
-    SkinEvalResult,
-    evaluate_daily_skin,
+    evaluate_daily_c_score,
 )
 from timezones import canonical_name as canonical_tz, resolve as resolve_tz
 
@@ -39,7 +33,7 @@ router = APIRouter()
 
 
 # ---------------------------------------------------------------------------
-# 兼容旧单测与外部引用的阶段阈值及评分辅助函数
+# 兼容旧单测与历史子分项计算的辅助函数
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -206,7 +200,7 @@ def _get_alert_level(consec: int) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 数据库辅助：绑定上下文解析、评估分表扩展列、历史轨迹加载
+# 数据库辅助：绑定上下文解析、评估分表扩展列（纯 C 命名）、历史轨迹加载
 # ---------------------------------------------------------------------------
 
 async def _resolve_device_context(
@@ -216,7 +210,6 @@ async def _resolve_device_context(
     bind_id: int | None = None,
     pet_id: int | None = None,
 ) -> tuple[str, int | None, int]:
-    """从 hiccpet_petos.device_bind_history / device / learning_period / user 解析设备对应的 pet_id、bind_id 与时区。"""
     tz_out = user_timezone
     bid_out = bind_id
     pid_out = int(pet_id or 0)
@@ -252,11 +245,13 @@ async def _resolve_device_context(
     return canonical_tz(tz_out, default="UTC"), bid_out, pid_out
 
 
-_ASSESS_ML_COLS = [
-    ("skin_tier", "VARCHAR(8) DEFAULT 'S0'"),
-    ("p_s0", "DECIMAL(6,4) DEFAULT 1.0000"),
-    ("p_s1", "DECIMAL(6,4) DEFAULT 0.0000"),
-    ("p_s2", "DECIMAL(6,4) DEFAULT 0.0000"),
+_ASSESS_C_COLS = [
+    ("c_level", "VARCHAR(4) DEFAULT 'C0'"),
+    ("c_value", "DECIMAL(8,2) DEFAULT 0.00"),
+    ("is_red_flag", "TINYINT(1) DEFAULT 0"),
+    ("p_c0", "DECIMAL(6,4) DEFAULT 1.0000"),
+    ("p_c1", "DECIMAL(6,4) DEFAULT 0.0000"),
+    ("p_c2", "DECIMAL(6,4) DEFAULT 0.0000"),
     ("quality_tier", "VARCHAR(12) DEFAULT 'green'"),
     ("scratch_per_h", "DECIMAL(10,4) DEFAULT 0.0000"),
     ("baseline_rate_per_h", "DECIMAL(10,4) DEFAULT 0.6500"),
@@ -305,10 +300,12 @@ async def _ensure_assessment_table(db: AsyncSession, device_id: int) -> str:
             data_quality        SMALLINT      NOT NULL DEFAULT 0,
             wear_minutes        INT           NOT NULL DEFAULT 0,
             worn_loose_minutes  DECIMAL(8,1)  NOT NULL DEFAULT 0,
-            skin_tier           VARCHAR(8)    DEFAULT 'S0',
-            p_s0                DECIMAL(6,4)  DEFAULT 1.0000,
-            p_s1                DECIMAL(6,4)  DEFAULT 0.0000,
-            p_s2                DECIMAL(6,4)  DEFAULT 0.0000,
+            c_level             VARCHAR(4)    DEFAULT 'C0',
+            c_value             DECIMAL(8,2)  DEFAULT 0.00,
+            is_red_flag         TINYINT(1)    DEFAULT 0,
+            p_c0                DECIMAL(6,4)  DEFAULT 1.0000,
+            p_c1                DECIMAL(6,4)  DEFAULT 0.0000,
+            p_c2                DECIMAL(6,4)  DEFAULT 0.0000,
             quality_tier        VARCHAR(12)   DEFAULT 'green',
             scratch_per_h       DECIMAL(10,4) DEFAULT 0.0000,
             baseline_rate_per_h DECIMAL(10,4) DEFAULT 0.6500,
@@ -327,7 +324,13 @@ async def _ensure_assessment_table(db: AsyncSession, device_id: int) -> str:
     existing_cols = {r.COLUMN_NAME: r.CHARACTER_MAXIMUM_LENGTH for r in existing_cols_rows}
 
     altered = False
-    for col_name, col_ddl in _ASSESS_ML_COLS:
+    # 清理早期测试产生的 S 命名列
+    for old_s_col in ("skin_tier", "p_s0", "p_s1", "p_s2"):
+        if old_s_col in existing_cols:
+            await db.execute(text(f"ALTER TABLE {a_tbl} DROP COLUMN `{old_s_col}`"))
+            altered = True
+
+    for col_name, col_ddl in _ASSESS_C_COLS:
         if col_name not in existing_cols:
             await db.execute(text(f"ALTER TABLE {a_tbl} ADD COLUMN `{col_name}` {col_ddl}"))
             altered = True
@@ -348,7 +351,6 @@ async def _fetch_behavior_window(
     start_ms: int,
     end_ms: int,
 ) -> tuple[list[tuple[int, int, int, float]], str | None]:
-    """从端侧结果库 pet_dog_behavior.d_{device_id} 拉取 [start_ms, end_ms) 内的所有行为片段。"""
     tname = f"d_{device_id}"
     exists = (await db.execute(text("""
         SELECT COUNT(*) FROM information_schema.TABLES
@@ -380,7 +382,7 @@ async def _fetch_behavior_window(
 
 
 # ---------------------------------------------------------------------------
-# 单设备日度皮肤评估主流程
+# 单设备日度硬件行为 C 评分评估主流程
 # ---------------------------------------------------------------------------
 
 async def assess_device(
@@ -390,8 +392,8 @@ async def assess_device(
     user_timezone: str | None = None,
     bind_id: int | None = None,
     pet_id: int | None = None,
-) -> SkinEvalResult:
-    """读取端侧行为事件，执行最新 16/19 维融合皮肤评估并写入业务库与评估分库。"""
+) -> BehaviorCEvalResult:
+    """读取端侧行为事件，执行最新 16/19 维融合 C 评分评估（C0/C1/C2）并写入业务库与评估分库。"""
     tz_resolved, bind_resolved, pet_resolved = await _resolve_device_context(
         db, device_id, user_timezone=user_timezone, bind_id=bind_id, pet_id=pet_id
     )
@@ -400,12 +402,10 @@ async def assess_device(
     day_end_ts = stat_date_ts + 86_400_000
     hist_start_ts = stat_date_ts - 35 * 86_400_000
 
-    # 一次索引范围扫描拉取近 35 天 + 当天行为事件（既供当天评估，也自动补齐未评估历史天的绿灯基线）
     all_events, ev_tz = await _fetch_behavior_window(db, device_id, hist_start_ts, day_end_ts)
     if not user_timezone and ev_tz:
         tz_resolved = canonical_tz(ev_tz, default=tz_resolved)
 
-    # 读取评估表中已有的近 35 天历史记录
     hist_map: dict[int, HistoricalDayPoint] = {}
     prev_rows = (await db.execute(text(f"""
         SELECT stat_date_ts, wear_minutes, scratch_count, consec_abnormal, data_quality
@@ -422,7 +422,6 @@ async def assess_device(
             data_quality=int(r.data_quality if r.data_quality is not None else 0),
         )
 
-    # 对行为表中有历史数据但尚未进评估表的日期，在内存按天快速聚合补齐基线上下文
     if all_events:
         bridge_ms = int(settings.skin_wear_bridge_gap_minutes * 60_000)
         day_buckets: dict[int, list[tuple[int, int, int, float]]] = {}
@@ -446,13 +445,12 @@ async def assess_device(
 
     history_points = sorted(hist_map.values(), key=lambda x: x.stat_date_ts)
 
-    # 当天行为事件（保留零点前 6 小时用于跨夜睡眠中断判定）
     today_events = [
         ev for ev in all_events
         if ev[1] > (stat_date_ts - 6 * 3_600_000) and ev[0] < day_end_ts
     ]
 
-    res = evaluate_daily_skin(
+    res = evaluate_daily_c_score(
         behavior_events=today_events,
         stat_date_ts=stat_date_ts,
         user_timezone=tz_resolved,
@@ -469,14 +467,13 @@ async def assess_device(
     local_date_str = _ts_to_local_date(stat_date_ts, tz_resolved)
     now_ms = int(time.time() * 1000)
 
-    # 兼容旧评估表各子分项映射
     wear_h_eff = max(res.wear_minutes / 60.0, 16.0)
     bl_count_equiv = round(res.baseline_rate_per_h * wear_h_eff, 2)
     z_equiv = round(float(res.features.get("zn_rate", 0.0)), 2) if res.data_quality != 1 else None
-    s1_score = round(min(25.0, max(0.0, float(res.features.get("zn_rate", 0.0)) * 6.0)), 1)
-    s2_score = round(min(25.0, res.probabilities[1] * 12.0 + res.probabilities[2] * 25.0), 1)
-    s3_score = round(min(20.0, res.night_scratch_count * 3.0 + res.rest_interrupt_count * 4.0), 1)
-    total_score = round(res.behavior_c_score, 1)
+    dim1_score = round(min(25.0, max(0.0, float(res.features.get("zn_rate", 0.0)) * 6.0)), 1)
+    dim2_score = round(min(25.0, res.probabilities[1] * 12.0 + res.probabilities[2] * 25.0), 1)
+    dim3_score = round(min(20.0, res.night_scratch_count * 3.0 + res.rest_interrupt_count * 4.0), 1)
+    total_score = round(res.c_value, 1)
     health_level = _score_to_level(total_score)
     loose_minutes = round(day_stats.loose_ms / 60_000.0, 1)
 
@@ -496,7 +493,7 @@ async def assess_device(
             wpeb_score,
             s1_score, s2_score, s3_score, s4_score, s5_score, s6_score,
             total_score, health_level,
-            skin_tier, p_s0, p_s1, p_s2, quality_tier,
+            c_level, c_value, is_red_flag, p_c0, p_c1, p_c2, quality_tier,
             scratch_per_h, baseline_rate_per_h, model_version,
             created_at, updated_at
         ) VALUES (
@@ -511,9 +508,9 @@ async def assess_device(
             :is_abnormal, :alert_level, :alert_reason,
             :data_quality, :wear_minutes, :worn_loose_minutes,
             :wpeb_score,
-            :s1_score, :s2_score, :s3_score, 0.0, 0.0, 0.0,
+            :dim1_score, :dim2_score, :dim3_score, 0.0, 0.0, 0.0,
             :total_score, :health_level,
-            :skin_tier, :p_s0, :p_s1, :p_s2, :quality_tier,
+            :c_level, :c_value, :is_red_flag, :p_c0, :p_c1, :p_c2, :quality_tier,
             :scratch_per_h, :baseline_rate_per_h, :model_version,
             :now_ms, :now_ms
         )
@@ -543,52 +540,56 @@ async def assess_device(
             s3_score            = VALUES(s3_score),
             total_score         = VALUES(total_score),
             health_level        = VALUES(health_level),
-            skin_tier           = VALUES(skin_tier),
-            p_s0                = VALUES(p_s0),
-            p_s1                = VALUES(p_s1),
-            p_s2                = VALUES(p_s2),
+            c_level             = VALUES(c_level),
+            c_value             = VALUES(c_value),
+            is_red_flag         = VALUES(is_red_flag),
+            p_c0                = VALUES(p_c0),
+            p_c1                = VALUES(p_c1),
+            p_c2                = VALUES(p_c2),
             quality_tier        = VALUES(quality_tier),
             scratch_per_h       = VALUES(scratch_per_h),
             baseline_rate_per_h = VALUES(baseline_rate_per_h),
             model_version       = VALUES(model_version),
             updated_at          = VALUES(updated_at)
     """), {
-        "stat_date_ts":       stat_date_ts,
-        "local_date":         local_date_str,
-        "user_timezone":      tz_resolved,
-        "scratch_count":      res.scratch_count,
-        "scratch_dur":        int(round(res.scratch_duration_sec * 1000)),
-        "scratch_avg_dur":    day_stats.scratch_avg_ms,
-        "scratch_max_dur":    day_stats.scratch_max_ms,
-        "night_count":        res.night_scratch_count,
-        "bl_mean":            bl_count_equiv,
-        "bl_std":             settings.baseline_std_floor,
-        "zscore":             z_equiv,
-        "avg_zscore":         round(res.ema3_rate_per_h, 2) if res.data_quality != 1 else None,
-        "consec_abnormal":    res.consec_abnormal,
-        "phase":              res.eval_phase,
-        "valid_days":         res.valid_days_30d,
-        "is_abnormal":        int(res.is_abnormal),
-        "alert_level":        res.alert_level,
-        "alert_reason":       res.alert_reason,
-        "data_quality":       res.data_quality,
-        "wear_minutes":       res.wear_minutes,
-        "worn_loose_minutes": loose_minutes,
-        "wpeb_score":         round(res.scratch_per_h, 4),
-        "s1_score":           s1_score,
-        "s2_score":           s2_score,
-        "s3_score":           s3_score,
-        "total_score":        total_score,
-        "health_level":       health_level,
-        "skin_tier":          res.skin_tier,
-        "p_s0":               res.probabilities[0],
-        "p_s1":               res.probabilities[1],
-        "p_s2":               res.probabilities[2],
-        "quality_tier":       res.quality_tier,
-        "scratch_per_h":      res.scratch_per_h,
+        "stat_date_ts":        stat_date_ts,
+        "local_date":          local_date_str,
+        "user_timezone":       tz_resolved,
+        "scratch_count":       res.scratch_count,
+        "scratch_dur":         int(round(res.scratch_duration_sec * 1000)),
+        "scratch_avg_dur":     day_stats.scratch_avg_ms,
+        "scratch_max_dur":     day_stats.scratch_max_ms,
+        "night_count":         res.night_scratch_count,
+        "bl_mean":             bl_count_equiv,
+        "bl_std":              settings.baseline_std_floor,
+        "zscore":              z_equiv,
+        "avg_zscore":          round(res.ema3_rate_per_h, 2) if res.data_quality != 1 else None,
+        "consec_abnormal":     res.consec_abnormal,
+        "phase":               res.eval_phase,
+        "valid_days":          res.valid_days_30d,
+        "is_abnormal":         int(res.is_abnormal),
+        "alert_level":         res.alert_level,
+        "alert_reason":        res.alert_reason,
+        "data_quality":        res.data_quality,
+        "wear_minutes":        res.wear_minutes,
+        "worn_loose_minutes":  loose_minutes,
+        "wpeb_score":          round(res.scratch_per_h, 4),
+        "dim1_score":          dim1_score,
+        "dim2_score":          dim2_score,
+        "dim3_score":          dim3_score,
+        "total_score":         total_score,
+        "health_level":        health_level,
+        "c_level":             res.c_level,
+        "c_value":             res.c_value,
+        "is_red_flag":         int(res.is_red_flag),
+        "p_c0":                res.probabilities[0],
+        "p_c1":                res.probabilities[1],
+        "p_c2":                res.probabilities[2],
+        "quality_tier":        res.quality_tier,
+        "scratch_per_h":       res.scratch_per_h,
         "baseline_rate_per_h": res.baseline_rate_per_h,
-        "model_version":      res.model_version,
-        "now_ms":             now_ms,
+        "model_version":       res.model_version,
+        "now_ms":              now_ms,
     })
 
     # 2) 同步更新个体基线表 pet_dog_scratch_baseline.pet_skin_baseline
@@ -621,9 +622,9 @@ async def assess_device(
     })
     await db.commit()
 
-    # 3) 写入业务库统一评估表 hiccpet_petos.algo_skin_assessment
+    # 3) 写入业务库统一 C 评分表 hiccpet_petos.algo_skin_assessment
     if settings.enable_petos_skin_table_write:
-        await _write_petos_skin_assessment(
+        await _write_petos_c_assessment(
             db=db,
             device_id=device_id,
             pet_id=pet_resolved,
@@ -634,7 +635,7 @@ async def assess_device(
             res=res,
         )
 
-    # 4) 可选：直接写入 hiccpet_petos.protocol_c_score_record（默认关闭，避免与后端旧定时任务冲突）
+    # 4) 可选：直接写入 hiccpet_petos.protocol_c_score_record（供后端 protocol-ctos 状态机消费）
     if settings.enable_petos_c_score_write and pet_resolved > 0 and res.data_quality != 1:
         await _write_petos_c_score(
             db=db,
@@ -661,16 +662,16 @@ async def assess_device(
     )
 
     logger.info(
-        "皮肤评估完成 device={} pet={} date={} tier={} probs={} quality={}({}m) "
-        "scratch={}({:.2f}/h vs base {:.2f}/h) score={:.1f}",
-        device_id, pet_resolved, local_date_str, res.skin_tier, res.probabilities,
-        res.quality_tier, res.wear_minutes, res.scratch_count,
-        res.scratch_per_h, res.baseline_rate_per_h, res.behavior_c_score,
+        "C评分评估完成 device={} pet={} date={} c_level={} c_value={:.1f} red_flag={} probs={} "
+        "quality={}({}m) scratch={}({:.2f}/h vs base {:.2f}/h)",
+        device_id, pet_resolved, local_date_str, res.c_level, res.c_value, res.is_red_flag,
+        res.probabilities, res.quality_tier, res.wear_minutes, res.scratch_count,
+        res.scratch_per_h, res.baseline_rate_per_h,
     )
     return res
 
 
-async def _write_petos_skin_assessment(
+async def _write_petos_c_assessment(
     db: AsyncSession,
     device_id: int,
     pet_id: int,
@@ -678,11 +679,11 @@ async def _write_petos_skin_assessment(
     local_date: str,
     stat_date_ts: int,
     user_timezone: str,
-    res: SkinEvalResult,
+    res: BehaviorCEvalResult,
 ) -> None:
-    """将最新皮肤评估结果幂等写入业务库 hiccpet_petos.algo_skin_assessment。"""
+    """将每日硬件行为 C 评分结果（C0/C1/C2）幂等写入业务库 hiccpet_petos.algo_skin_assessment。"""
     try:
-        await db.execute(text(PETOS_SKIN_TABLE_DDL.format(biz=settings.biz_schema)))
+        await ensure_petos_cscore_table(db)
         feat_json = json.dumps(
             {k: round(float(v), 5) for k, v in res.features.items()},
             ensure_ascii=False,
@@ -690,8 +691,8 @@ async def _write_petos_skin_assessment(
         await db.execute(text(f"""
             INSERT INTO `{settings.biz_schema}`.`algo_skin_assessment` (
                 device_id, pet_id, bind_id, stat_date, stat_date_ts, user_timezone,
-                skin_tier, tier_idx, p_s0, p_s1, p_s2,
-                behavior_c_score, c_level, alert_level, is_abnormal, alert_reason,
+                c_level, c_idx, c_value, is_red_flag, p_c0, p_c1, p_c2,
+                alert_level, is_abnormal, alert_reason,
                 quality_tier, data_quality, wear_minutes,
                 scratch_count, scratch_duration_sec, scratch_max_dur_sec,
                 scratch_per_h, ema3_rate_per_h, baseline_rate_per_h,
@@ -700,8 +701,8 @@ async def _write_petos_skin_assessment(
                 features_json, model_version
             ) VALUES (
                 :device_id, :pet_id, :bind_id, :stat_date, :stat_date_ts, :user_timezone,
-                :skin_tier, :tier_idx, :p_s0, :p_s1, :p_s2,
-                :c_score, :c_level, :alert_level, :is_abnormal, :alert_reason,
+                :c_level, :c_idx, :c_value, :is_red_flag, :p_c0, :p_c1, :p_c2,
+                :alert_level, :is_abnormal, :alert_reason,
                 :quality_tier, :data_quality, :wear_minutes,
                 :scratch_count, :scratch_duration_sec, :scratch_max_dur_sec,
                 :scratch_per_h, :ema3_rate_per_h, :baseline_rate_per_h,
@@ -714,13 +715,13 @@ async def _write_petos_skin_assessment(
                 bind_id              = COALESCE(VALUES(bind_id), bind_id),
                 stat_date_ts         = VALUES(stat_date_ts),
                 user_timezone        = VALUES(user_timezone),
-                skin_tier            = VALUES(skin_tier),
-                tier_idx             = VALUES(tier_idx),
-                p_s0                 = VALUES(p_s0),
-                p_s1                 = VALUES(p_s1),
-                p_s2                 = VALUES(p_s2),
-                behavior_c_score     = VALUES(behavior_c_score),
                 c_level              = VALUES(c_level),
+                c_idx                = VALUES(c_idx),
+                c_value              = VALUES(c_value),
+                is_red_flag          = VALUES(is_red_flag),
+                p_c0                 = VALUES(p_c0),
+                p_c1                 = VALUES(p_c1),
+                p_c2                 = VALUES(p_c2),
                 alert_level          = VALUES(alert_level),
                 is_abnormal          = VALUES(is_abnormal),
                 alert_reason         = VALUES(alert_reason),
@@ -750,13 +751,13 @@ async def _write_petos_skin_assessment(
             "stat_date":            local_date,
             "stat_date_ts":         stat_date_ts,
             "user_timezone":        user_timezone,
-            "skin_tier":            res.skin_tier,
-            "tier_idx":             res.tier_idx,
-            "p_s0":                 res.probabilities[0],
-            "p_s1":                 res.probabilities[1],
-            "p_s2":                 res.probabilities[2],
-            "c_score":              res.behavior_c_score,
             "c_level":              res.c_level,
+            "c_idx":                res.c_idx,
+            "c_value":              res.c_value,
+            "is_red_flag":          int(res.is_red_flag),
+            "p_c0":                 res.probabilities[0],
+            "p_c1":                 res.probabilities[1],
+            "p_c2":                 res.probabilities[2],
             "alert_level":          res.alert_level,
             "is_abnormal":          int(res.is_abnormal),
             "alert_reason":         res.alert_reason,
@@ -792,14 +793,15 @@ async def _write_petos_c_score(
     device_id: int,
     pet_id: int,
     local_date: str,
-    res: SkinEvalResult,
+    res: BehaviorCEvalResult,
 ) -> None:
-    """可选：将模型评估 C0/C1/C2 同步写入 hiccpet_petos.protocol_c_score_record。"""
+    """可选：将模型评估 C0/C1/C2 直接写入 hiccpet_petos.protocol_c_score_record。"""
     try:
         detail = json.dumps({
-            "source": "algo_service_skin_ml",
+            "source": "algo_service_c_ml",
             "model_version": res.model_version,
-            "skin_tier": res.skin_tier,
+            "c_level": res.c_level,
+            "c_value": res.c_value,
             "probabilities": res.probabilities,
             "quality_tier": res.quality_tier,
             "scratch_per_h": res.scratch_per_h,
@@ -820,9 +822,9 @@ async def _write_petos_c_score(
             "pid":      pet_id,
             "did":      device_id,
             "sdate":    local_date,
-            "c_val":    res.behavior_c_score,
+            "c_val":    res.c_value,
             "c_lvl":    res.c_level,
-            "red_flag": int(res.tier_idx == 2 and res.alert_level >= 2),
+            "red_flag": int(res.is_red_flag),
             "detail":   detail,
         })
         await db.commit()
@@ -845,7 +847,6 @@ async def _write_daily_summary(
     now_ms: int,
     bind_id: int | None = None,
 ) -> None:
-    """Upsert 去重后的每日行为汇总到 pet_dog_daily_summary.d_{device_id}。"""
     s_tbl = f"`{settings.pg_schema_daily_summary}`.`d_{device_id}`"
     await db.execute(text(f"""
         CREATE TABLE IF NOT EXISTS {s_tbl} (
@@ -951,12 +952,8 @@ async def _write_daily_summary(
     await db.commit()
 
 
-# ---------------------------------------------------------------------------
-# 批量调度任务入口（端侧模式下同时封账昨日完整 24h 并刷新今日评估）
-# ---------------------------------------------------------------------------
-
 async def run_batch_assessment(stat_date_ts: int | None = None) -> None:
-    """对所有活跃绑定设备执行每日皮肤健康评估。"""
+    """对所有活跃绑定设备执行每日硬件行为 C 评分评估。"""
     now_ms = int(time.time() * 1000)
 
     async with AsyncSessionLocal() as db:
@@ -974,7 +971,6 @@ async def run_batch_assessment(stat_date_ts: int | None = None) -> None:
             target_days = [stat_date_ts]
         else:
             today_ts = _day_start_utc_ms(now_ms, tz)
-            # 端侧模式下先封账昨日完整 24h，再更新今日实时评估
             target_days = [today_ts - 86_400_000, today_ts]
 
         for d_ts in target_days:
@@ -982,36 +978,37 @@ async def run_batch_assessment(stat_date_ts: int | None = None) -> None:
                 try:
                     await assess_device(db, did, d_ts, tz, bind_id=bid, pet_id=pid)
                 except Exception:
-                    logger.exception("评估失败 device={} day_ts={}", did, d_ts)
+                    logger.exception("C评分评估失败 device={} day_ts={}", did, d_ts)
 
 
 # ---------------------------------------------------------------------------
-# REST 接口：查询报告 / 按需触发评估 / 无状态事件直接评估
+# REST 接口：查询 C 评分报告 / 按需触发评估 / 无状态事件直接评估
 # ---------------------------------------------------------------------------
 
 class AssessmentReport(BaseModel):
     device_id: int
     stat_date_ts: int
     local_date: str | None = None
-    scratch_count: int
-    zscore: float | None = None
-    is_abnormal: bool
-    alert_level: int
-    alert_reason: str | None = None
-    eval_phase: int
-    valid_days: int
-    confidence: float
-    total_score: float
-    health_level: int
-    # 新增最新皮肤评估字段（保持旧字段 100% 兼容）
-    skin_tier: str = "S0"
-    c_level: str = "C0"
-    probabilities: list[float] = Field(default_factory=lambda: [1.0, 0.0, 0.0])
+    c_level: str = "C0"           # 核心输出：C0 / C1 / C2
+    c_idx: int = 0                # 0=C0, 1=C1, 2=C2
+    c_value: float = 0.0          # 核心输出：0~100 硬件行为C评分
+    is_red_flag: bool = False     # 核心输出：红旗标记
+    probabilities: list[float] = Field(default_factory=lambda: [1.0, 0.0, 0.0])  # [p_c0, p_c1, p_c2]
     quality_tier: str = "green"
     data_quality: int = 0
     wear_minutes: int = 0
+    scratch_count: int = 0
     scratch_per_h: float = 0.0
     baseline_rate_per_h: float = 0.65
+    zscore: float | None = None
+    is_abnormal: bool = False
+    alert_level: int = 0
+    alert_reason: str | None = None
+    eval_phase: int = 0
+    valid_days: int = 0
+    confidence: float = 0.0
+    total_score: float = 0.0
+    health_level: int = 0
     model_version: str = ""
 
 
@@ -1050,7 +1047,7 @@ async def get_report(
     stat_date: str | None = None,
     db: AsyncSession = Depends(get_session),
 ):
-    """返回指定设备最新一天（或指定 local_date）的皮肤健康评估报告。"""
+    """返回指定设备最新一天（或指定 local_date）的硬件行为 C 评分评估报告（仅输出 C0/C1/C2）。"""
     tname = f"d_{device_id}"
     exists = (await db.execute(text("""
         SELECT COUNT(*) FROM information_schema.TABLES
@@ -1070,7 +1067,8 @@ async def get_report(
                d.eval_phase, d.valid_days,
                b.confidence,
                d.total_score, d.health_level,
-               d.skin_tier, d.p_s0, d.p_s1, d.p_s2,
+               d.c_level, d.c_value, d.is_red_flag,
+               d.p_c0, d.p_c1, d.p_c2,
                d.quality_tier, d.data_quality, d.wear_minutes,
                d.scratch_per_h, d.baseline_rate_per_h, d.model_version
         FROM   {a_tbl} d
@@ -1086,13 +1084,28 @@ async def get_report(
     if row is None:
         raise HTTPException(status_code=404, detail="暂无评估数据")
 
-    tier = str(row.skin_tier or "S0")
-    c_lvl = {"S0": "C0", "S1": "C1", "S2": "C2"}.get(tier, "C0")
+    c_lvl = str(row.c_level or "C0")
+    c_idx = {"C0": 0, "C1": 1, "C2": 2}.get(c_lvl, 0)
+    c_val = float(row.c_value if row.c_value is not None else (row.total_score or 0.0))
     return AssessmentReport(
         device_id=int(row.device_id),
         stat_date_ts=int(row.stat_date_ts),
         local_date=row.local_date,
+        c_level=c_lvl,
+        c_idx=c_idx,
+        c_value=c_val,
+        is_red_flag=bool(row.is_red_flag),
+        probabilities=[
+            float(row.p_c0 if row.p_c0 is not None else 1.0),
+            float(row.p_c1 if row.p_c1 is not None else 0.0),
+            float(row.p_c2 if row.p_c2 is not None else 0.0),
+        ],
+        quality_tier=str(row.quality_tier or ("red" if int(row.data_quality or 0) == 1 else "green")),
+        data_quality=int(row.data_quality or 0),
+        wear_minutes=int(row.wear_minutes or 0),
         scratch_count=int(row.scratch_count or 0),
+        scratch_per_h=float(row.scratch_per_h or 0.0),
+        baseline_rate_per_h=float(row.baseline_rate_per_h or settings.skin_pop_healthy_rate),
         zscore=float(row.zscore) if row.zscore is not None else None,
         is_abnormal=bool(row.is_abnormal),
         alert_level=int(row.alert_level or 0),
@@ -1100,20 +1113,8 @@ async def get_report(
         eval_phase=int(row.eval_phase or 0),
         valid_days=int(row.valid_days or 0),
         confidence=float(row.confidence or 0.0),
-        total_score=float(row.total_score or 0.0),
+        total_score=float(row.total_score or c_val),
         health_level=int(row.health_level or 0),
-        skin_tier=tier,
-        c_level=c_lvl,
-        probabilities=[
-            float(row.p_s0 if row.p_s0 is not None else 1.0),
-            float(row.p_s1 if row.p_s1 is not None else 0.0),
-            float(row.p_s2 if row.p_s2 is not None else 0.0),
-        ],
-        quality_tier=str(row.quality_tier or ("red" if int(row.data_quality or 0) == 1 else "green")),
-        data_quality=int(row.data_quality or 0),
-        wear_minutes=int(row.wear_minutes or 0),
-        scratch_per_h=float(row.scratch_per_h or 0.0),
-        baseline_rate_per_h=float(row.baseline_rate_per_h or settings.skin_pop_healthy_rate),
         model_version=str(row.model_version or ""),
     )
 
@@ -1124,7 +1125,7 @@ async def trigger_device_assessment(
     req: TriggerAssessmentRequest | None = None,
     db: AsyncSession = Depends(get_session),
 ):
-    """按需立即对单台设备执行端侧行为读取 + 最新皮肤评估并落库。"""
+    """按需立即对单台设备执行端侧行为读取 + 最新 C 评分评估（C0/C1/C2）并落库。"""
     tz_resolved, bind_id, pet_id = await _resolve_device_context(
         db, device_id, user_timezone=(req.user_timezone if req else None)
     )
@@ -1134,7 +1135,6 @@ async def trigger_device_assessment(
     elif req and req.stat_date:
         day_ts = _date_str_to_day_start_ms(req.stat_date, tz_resolved)
     else:
-        # 默认取该设备行为表最新一条事件所在日期；无事件则取今天
         tname = f"d_{device_id}"
         exists = (await db.execute(text("""
             SELECT COUNT(*) FROM information_schema.TABLES
@@ -1157,7 +1157,7 @@ async def trigger_device_assessment(
 
 @router.post("/evaluate-events")
 async def evaluate_events_stateless(req: StatelessEvalRequest):
-    """无状态即时评估接口：直接传入端侧行为片段列表与历史摘要，返回 16/19 维特征及 S0/S1/S2 概率。"""
+    """无状态即时评估接口：直接传入端侧行为片段列表与历史摘要，返回 16/19 维特征及 C0/C1/C2 评估结果。"""
     evs = [(e.ts_start, e.ts_end, e.behavior, e.confidence) for e in req.events]
     hist = [
         HistoricalDayPoint(
@@ -1169,7 +1169,7 @@ async def evaluate_events_stateless(req: StatelessEvalRequest):
         )
         for h in req.history
     ]
-    res = evaluate_daily_skin(
+    res = evaluate_daily_c_score(
         behavior_events=evs,
         stat_date_ts=req.stat_date_ts,
         user_timezone=req.user_timezone,
@@ -1177,11 +1177,14 @@ async def evaluate_events_stateless(req: StatelessEvalRequest):
         mxacc=req.mxacc,
     )
     return {
-        "skin_tier": res.skin_tier,
-        "tier_idx": res.tier_idx,
         "c_level": res.c_level,
+        "c_idx": res.c_idx,
+        "c_value": res.c_value,
+        "is_red_flag": res.is_red_flag,
         "probabilities": list(res.probabilities),
-        "behavior_c_score": res.behavior_c_score,
+        "p_c0": res.probabilities[0],
+        "p_c1": res.probabilities[1],
+        "p_c2": res.probabilities[2],
         "alert_level": res.alert_level,
         "is_abnormal": res.is_abnormal,
         "alert_reason": res.alert_reason,
