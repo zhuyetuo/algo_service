@@ -327,12 +327,13 @@ def _build_c_explanations(
     rest_int_cnt: int,
     final_streak: int,
 ) -> tuple[str, str]:
-    """构建 (reason_brief, reason_detail) 双层解释文案。"""
+    """构建 (reason_brief, reason_detail) 双层解释文案（reason_detail 分维度分条输出）。"""
     p0, p1, p2 = probs
     pop_prior = settings.skin_pop_healthy_rate
     phase_zh = PHASE_LABELS_ZH.get(phase, f"阶段{phase}")
     qt_zh = QUALITY_LABELS_ZH.get(qt, qt)
     burst_pct = (cluster_cnt / max(ev_cnt, 1)) * 100.0 if ev_cnt > 0 else 0.0
+    rf_txt = "已触发" if is_red_flag else "未触发"
 
     # 1) 红灯（佩戴 <4h 跳过）
     if decision_tag == "red_gate":
@@ -340,13 +341,19 @@ def _build_c_explanations(
             f"C0（佩戴不足跳过评估）：当日有效佩戴仅 {wear_h:.1f} 小时（<4h 门槛），"
             f"数据不足跳过模型判定，默认维持 C0。"
         )
-        detail = (
-            f"【评估结论】输出等级 C0（C评分 0.0/100，红旗=否；因有效佩戴不足跳过模型推理）。"
-            f"【佩戴与基线】当日有效佩戴 {wear_h:.1f} 小时（{wear_minutes} 分钟），属于{qt_zh}；"
-            f"历史累计 {total_green} 个绿灯有效天（近30天 {n_g30} 天，{phase_zh}），当前个体基线 {base_rate:.2f} 次/h（群体健康参考 {pop_prior:.2f} 次/h）。"
-            f"【当日片段统计】短时佩戴期间记录到抓挠 {ev_cnt} 次（累计 {tot_dur_sec:.1f} 秒，单次最长 {max_dur_sec:.1f} 秒）。"
-            f"【判定依据】有效佩戴低于 4 小时采样代表性不足，为防止短时样本放大假阳性，系统按门控规则跳过评估、不计入基线，并原样保留此前连续异常计数（{final_streak} 天）。"
-        )
+        detail = "\n".join([
+            "1. 评估结论",
+            "   - 等级与评分：C0（因佩戴时长不足跳过模型推理，C评分记 0.0 / 100，红旗信号：未触发）",
+            "2. 佩戴质量与基线",
+            f"   - 当日佩戴：{wear_h:.1f} 小时（{wear_minutes} 分钟）｜{qt_zh}",
+            f"   - 个体基线：{base_rate:.2f} 次/h（近30天绿灯 {n_g30} 天 / 累计 {total_green} 天，{phase_zh}；健康犬群体参考 {pop_prior:.2f} 次/h）",
+            "3. 抓挠频次与时长（仅短时片段）",
+            f"   - 片段统计：记录到抓挠 {ev_cnt} 次｜累计 {tot_dur_sec:.1f} 秒｜单次最长 {max_dur_sec:.1f} 秒",
+            "4. 连续性状态",
+            f"   - 连续异常：原样保留此前计数（{final_streak} 天），不重置也不累加",
+            "5. 判定依据",
+            "   - 有效佩戴低于 4 小时采样代表性不足，按门控规则跳过当日模型评估且不计入个体基线，避免短时样本放大假阳性。",
+        ])
         return brief, detail
 
     # 2) 新戴前 1~2 绿灯天适应期保护
@@ -355,30 +362,41 @@ def _build_c_explanations(
             f"C0（基线学习期 {total_green}/3 绿灯天）：当日抓挠 {rate:.2f} 次/h（共 {ev_cnt} 次），"
             f"处于新戴项圈适应保护期，暂不判为异常。"
         )
-        detail = (
-            f"【评估结论】输出等级 C0（学习期折算 C评分 {c_value:.1f}/100，红旗=否），"
-            f"原始三模型融合概率 P(C0)={p0:.1%} / P(C1)={p1:.1%} / P(C2)={p2:.1%}。"
-            f"【佩戴与基线】当日有效佩戴 {wear_h:.1f} 小时（{wear_minutes} 分钟，{qt_zh}）；"
-            f"当前为第 {total_green}/3 个绿灯有效天（{phase_zh}），经验贝叶斯过渡基线 {base_rate:.2f} 次/h（群体健康参考 {pop_prior:.2f} 次/h）。"
-            f"【频次与时长】当日共抓挠 {ev_cnt} 次（{rate:.2f} 次/h，3日平滑 {ema3:.2f} 次/h），"
-            f"累计时长 {tot_dur_sec:.1f} 秒（平均单次 {avg_dur_sec:.1f} 秒，单次最长 {max_dur_sec:.1f} 秒）。"
-            f"【簇发与睡眠影响】10分钟内连续簇发 {cluster_cnt} 次（占 {burst_pct:.0f}%），"
-            f"夜间(22:00-06:00)抓挠 {night_cnt} 次，凌晨深睡(00:00-05:00) {deep_night_cnt} 次，打断持续睡眠 {rest_int_cnt} 次。"
-            f"【判定依据】犬只首次佩戴项圈前 1~2 天普遍存在异物适应性抓挠，当日未触发极端狂挠红旗（>=3.5次/h且>=5分钟或单次>=75秒），故按适应期保护输出 C0 并继续建立个体基线。"
-        )
+        detail = "\n".join([
+            "1. 评估结论",
+            f"   - 等级与评分：C0（基线学习期保护，折算 C评分 {c_value:.1f} / 100，红旗信号：未触发）",
+            f"   - 模型原始概率：P(C0)={p0:.1%} ｜ P(C1)={p1:.1%} ｜ P(C2)={p2:.1%}",
+            "2. 佩戴质量与基线",
+            f"   - 当日佩戴：{wear_h:.1f} 小时（{wear_minutes} 分钟）｜{qt_zh}",
+            f"   - 学习进度：第 {total_green} / 3 个有效绿灯天（{phase_zh}）",
+            f"   - 过渡基线：{base_rate:.2f} 次/h（经验贝叶斯收缩值；健康犬群体参考 {pop_prior:.2f} 次/h）",
+            "3. 抓挠频次与时长",
+            f"   - 抓挠频次：共 {ev_cnt} 次（{rate:.2f} 次/h，3日平滑 {ema3:.2f} 次/h）",
+            f"   - 抓挠时长：累计 {tot_dur_sec:.1f} 秒｜单次平均 {avg_dur_sec:.1f} 秒｜单次最长 {max_dur_sec:.1f} 秒",
+            "4. 簇发与睡眠影响",
+            f"   - 密集簇发：10分钟内连续簇发 {cluster_cnt} 次（占比 {burst_pct:.0f}%）",
+            f"   - 夜间与睡眠：夜间(22:00-06:00) {night_cnt} 次｜凌晨深睡(00:00-05:00) {deep_night_cnt} 次｜打断持续睡眠 {rest_int_cnt} 次",
+            "5. 判定依据",
+            "   - 犬只首次佩戴项圈前 1~2 天常有异物适应性抓挠；当日未触发极端狂挠红旗（≥3.5次/h且≥5分钟或单次≥75秒），故输出 C0 并继续建立个体基线。",
+        ])
         return brief, detail
 
-    # 3) 通用定量明细块（供 C0/C1/C2 共享）
-    common_metrics = (
-        f"【评估结论】输出等级 {c_level}（{C_LEVEL_LABELS_ZH[c_idx]}，C评分 {c_value:.1f}/100，"
-        f"红旗={'是' if is_red_flag else '否'}），三模型软投票概率 P(C0)={p0:.1%} / P(C1)={p1:.1%} / P(C2)={p2:.1%}。"
-        f"【佩戴与基线】当日有效佩戴 {wear_h:.1f} 小时（{wear_minutes} 分钟，{qt_zh}）；"
-        f"近30天有效绿灯 {n_g30} 天（累计 {total_green} 天，{phase_zh}），个体健康基线 {base_rate:.2f} 次/h（群体健康参考 {pop_prior:.2f} 次/h）。"
-        f"【频次与时长】当日共抓挠 {ev_cnt} 次（{rate:.2f} 次/h，为个体基线的 {rel_ratio:.2f} 倍、健康犬均值的 {rel_pop_ratio:.2f} 倍，3日平滑 {ema3:.2f} 次/h）；"
-        f"累计时长 {tot_dur_sec:.1f} 秒，平均单次 {avg_dur_sec:.1f} 秒，单次最长 {max_dur_sec:.1f} 秒。"
-        f"【簇发与睡眠影响】10分钟内连续簇发 {cluster_cnt} 次（占 {burst_pct:.0f}%）；"
-        f"夜间(22:00-06:00)抓挠 {night_cnt} 次，凌晨深睡(00:00-05:00) {deep_night_cnt} 次，打断持续睡眠/静息 {rest_int_cnt} 次，连续异常天数 {final_streak} 天。"
-    )
+    # 3) C0 / C1 / C2 通用四维定量块
+    sections = [
+        "1. 评估结论",
+        f"   - 等级与评分：{c_level}（{C_LEVEL_LABELS_ZH[c_idx]}），C评分 {c_value:.1f} / 100，红旗信号：{rf_txt}",
+        f"   - 模型融合概率：P(C0)={p0:.1%} ｜ P(C1)={p1:.1%} ｜ P(C2)={p2:.1%}",
+        "2. 佩戴质量与基线",
+        f"   - 当日佩戴：{wear_h:.1f} 小时（{wear_minutes} 分钟）｜{qt_zh}",
+        f"   - 个体基线：{base_rate:.2f} 次/h（近30天绿灯 {n_g30} 天 / 累计 {total_green} 天，{phase_zh}；健康犬群体参考 {pop_prior:.2f} 次/h）",
+        "3. 抓挠频次与时长",
+        f"   - 抓挠频次：共 {ev_cnt} 次（{rate:.2f} 次/h），为自身基线的 {rel_ratio:.2f} 倍、健康犬均值的 {rel_pop_ratio:.2f} 倍（3日平滑 {ema3:.2f} 次/h）",
+        f"   - 抓挠时长：累计 {tot_dur_sec:.1f} 秒｜单次平均 {avg_dur_sec:.1f} 秒｜单次最长 {max_dur_sec:.1f} 秒",
+        "4. 簇发与睡眠影响",
+        f"   - 密集簇发：10分钟内连续簇发 {cluster_cnt} 次（占比 {burst_pct:.0f}%）",
+        f"   - 夜间与睡眠：夜间(22:00-06:00) {night_cnt} 次｜凌晨深睡(00:00-05:00) {deep_night_cnt} 次｜打断持续睡眠 {rest_int_cnt} 次",
+        f"   - 持续性：连续异常 {final_streak} 天",
+    ]
 
     # 4) C0 各类正常场景
     if c_idx == 0:
@@ -393,13 +411,13 @@ def _build_c_explanations(
                 f"C0 半天佩戴观察中：佩戴 {wear_h:.1f}h 内抓挠 {ev_cnt} 次（{rate:.2f} 次/h），"
                 f"未达半天高把握异常阈值，暂维持 C0 观察。"
             )
-            rule_desc = "当日为 4~12h 黄灯半天佩戴，轻度波动尚未达到半天单向高置信预警线（P(C1)>=50% 或相对基线>=2.0倍），按降噪门控维持 C0 且当日数据不污染个体基线。"
+            rule_desc = "当日为 4~12h 黄灯半天佩戴，轻度波动未达到半天单向高置信预警线（P(C1)≥50% 或相对基线≥2.0倍），按降噪门控维持 C0 且不污染个体基线。"
         elif qt == "yellow":
             brief = (
                 f"C0 行为正常（半天佩戴 {wear_h:.1f}h）：期间抓挠 {ev_cnt} 次（{rate:.2f} 次/h，基线 {base_rate:.2f} 次/h），"
                 f"未见异常抓挠信号。"
             )
-            rule_desc = f"三模型融合以 P(C0)={p0:.1%} 判定行为正常；因佩戴不足 12 小时，当日仅输出评估结论而不更新 30 天绿灯基线。"
+            rule_desc = f"三模型融合以 P(C0)={p0:.1%} 判定行为正常；因佩戴不足 12 小时，当日仅输出结论而不更新 30 天绿灯基线。"
         else:
             if rate <= base_rate * 0.85:
                 cmp_txt = f"低于个体基线（{base_rate:.2f} 次/h）"
@@ -408,8 +426,9 @@ def _build_c_explanations(
             else:
                 cmp_txt = f"略高于个体基线（{base_rate:.2f} 次/h）但仍在正常波动范围内"
             brief = f"C0 行为正常：当日抓挠 {ev_cnt} 次（{rate:.2f} 次/h），{cmp_txt}，昼夜与睡眠节律正常。"
-            rule_desc = f"16维行为特征经 XGBoost+GBDT+RF 三模型融合推理（P(C0)={p0:.1%} 主导），频次、时长、簇发度及夜间睡眠均未见异常偏离，判定为 C0。"
-        return brief, common_metrics + f"【判定依据】{rule_desc}"
+            rule_desc = f"16维行为特征经 XGBoost+GBDT+RF 三模型软投票融合推理（P(C0)={p0:.1%} 主导），频次、时长、簇发度及夜间睡眠均未见异常偏离，判定为 C0。"
+        detail = "\n".join(sections + ["5. 判定依据", f"   - {rule_desc}"])
+        return brief, detail
 
     # 5) C1 / C2 异常场景
     highlights: list[str] = []
@@ -437,8 +456,8 @@ def _build_c_explanations(
 
     if decision_tag == "red_flag_guardrail_c2":
         rule_desc = (
-            "命中红旗强异常规则（相对自身基线激增>=3倍且高频长抓挠、或单次连续狂挠>=60秒、或多次打断持续睡眠），"
-            f"结合模型概率 P(C2)={p2:.1%} 直接定级为 C2 明显异常（红旗={'是' if is_red_flag else '否'}）。"
+            "命中红旗强异常规则（相对自身基线激增≥3倍且高频长抓挠、或单次连续狂挠≥60秒、或多次打断持续睡眠），"
+            f"结合模型概率 P(C2)={p2:.1%} 直接定级为 C2 明显异常。"
         )
     elif decision_tag == "streak_guardrail_c2":
         rule_desc = f"抓挠已连续 {final_streak} 天持续偏离基线且伴随较高异常倾向（P(C2)={p2:.1%}，频率 {rate:.2f} 次/h），按持续性升级规则判定为 C2。"
@@ -448,9 +467,11 @@ def _build_c_explanations(
         dom_p = p1 if c_idx == 1 else p2
         rule_desc = (
             f"16维行为特征经 XGBoost+GBDT+RF 三模型软投票融合推理（P({c_level})={dom_p:.1%} 主导），"
-            f"综合考虑个体基线偏离（{rel_ratio:.2f}x）、簇发强度（{cluster_cnt}次）与夜间睡眠打断（{rest_int_cnt}次），判定为 {c_level}。"
+            f"结合个体基线偏离（{rel_ratio:.2f}x）、簇发强度（{cluster_cnt}次）与夜间睡眠打断（{rest_int_cnt}次），综合判定为 {c_level}。"
         )
-    return brief, common_metrics + f"【判定依据】{rule_desc}"
+
+    detail = "\n".join(sections + ["5. 判定依据", f"   - {rule_desc}"])
+    return brief, detail
 
 
 @dataclass
