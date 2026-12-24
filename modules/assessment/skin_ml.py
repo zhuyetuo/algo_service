@@ -381,21 +381,37 @@ def _build_c_explanations(
         ])
         return brief, detail
 
-    # 3) C0 / C1 / C2 通用四维定量块
+    # 按本犬当前基线折算绝对频次参考区间
+    b145 = base_rate * 1.45
+    b180 = base_rate * 1.80
+    b300 = base_rate * 3.00
+
+    # 3) C0 / C1 / C2 通用四维定量块（范围说明单独换行，不加括号）
     sections = [
         "1. 评估结论",
         f"   - 等级与评分：{c_level}（{C_LEVEL_LABELS_ZH[c_idx]}），C评分 {c_value:.1f} / 100，红旗信号：{rf_txt}",
+        "     · 评分参考：C0 正常 0~29 ｜ C1 轻度异常 30~49 ｜ C2 明显异常 50~100",
         f"   - 模型融合概率：P(C0)={p0:.1%} ｜ P(C1)={p1:.1%} ｜ P(C2)={p2:.1%}",
         "2. 佩戴质量与基线",
         f"   - 当日佩戴：{wear_h:.1f} 小时（{wear_minutes} 分钟）｜{qt_zh}",
-        f"   - 个体基线：{base_rate:.2f} 次/h（近30天绿灯 {n_g30} 天 / 累计 {total_green} 天，{phase_zh}；健康犬群体参考 {pop_prior:.2f} 次/h）",
+        "     · 佩戴分级：绿灯 >=12h 完整佩戴 ｜ 黄灯 4~12h 半天观察 ｜ 红灯 <4h 跳过",
+        f"   - 个体基线：{base_rate:.2f} 次/h（近30天绿灯 {n_g30} 天 / 累计 {total_green} 天，{phase_zh}）",
+        f"   - 群体参考：健康犬均值 {pop_prior:.2f} 次/h",
+        "     · 群体档位：正常 <1.0 次/h ｜ 偏高 1.0~1.8 次/h ｜ 明显偏高 >=1.8 次/h，仅作参考非硬切",
         "3. 抓挠频次与时长",
-        f"   - 抓挠频次：共 {ev_cnt} 次（{rate:.2f} 次/h），为自身基线的 {rel_ratio:.2f} 倍、健康犬均值的 {rel_pop_ratio:.2f} 倍（3日平滑 {ema3:.2f} 次/h）",
+        f"   - 抓挠频次：共 {ev_cnt} 次（{rate:.2f} 次/h，3日平滑 {ema3:.2f} 次/h）",
+        f"   - 相对自身基线：{rel_ratio:.2f} 倍",
+        f"     · 自身基线参考：正常 <1.45倍/<{b145:.2f}次/h ｜ 关注 1.45~1.8倍/{b145:.2f}~{b180:.2f}次/h ｜ 偏高 1.8~3.0倍/{b180:.2f}~{b300:.2f}次/h ｜ 红旗 >=3.0倍/>={b300:.2f}次/h",
+        f"   - 相对健康犬均值：{rel_pop_ratio:.2f} 倍",
+        "     · 群体倍数参考：正常 <1.5倍 ｜ 偏高 1.5~2.8倍 ｜ 明显偏高 >=2.8倍，仅作参考非硬切",
         f"   - 抓挠时长：累计 {tot_dur_sec:.1f} 秒｜单次平均 {avg_dur_sec:.1f} 秒｜单次最长 {max_dur_sec:.1f} 秒",
+        "     · 时长参考：累计 <45秒 极低护栏 ｜ >=180秒 红旗参与线；单次最长 <18秒 极低护栏 ｜ >=60秒 红旗触发线",
         "4. 簇发与睡眠影响",
         f"   - 密集簇发：10分钟内连续簇发 {cluster_cnt} 次（占比 {burst_pct:.0f}%）",
         f"   - 夜间与睡眠：夜间(22:00-06:00) {night_cnt} 次｜凌晨深睡(00:00-05:00) {deep_night_cnt} 次｜打断持续睡眠 {rest_int_cnt} 次",
+        "     · 睡眠打断参考：0次 正常 ｜ 1~2次 关注 ｜ >=3次且>=1.5次/h 红旗触发线",
         f"   - 持续性：连续异常 {final_streak} 天",
+        "     · 持续性参考：0~1天 单日 ｜ >=2天 偏高可触发C1护栏 ｜ >=3天 偏高可触发C2升级",
     ]
 
     # 4) C0 各类正常场景
@@ -427,7 +443,11 @@ def _build_c_explanations(
                 cmp_txt = f"略高于个体基线（{base_rate:.2f} 次/h）但仍在正常波动范围内"
             brief = f"C0 行为正常：当日抓挠 {ev_cnt} 次（{rate:.2f} 次/h），{cmp_txt}，昼夜与睡眠节律正常。"
             rule_desc = f"16维行为特征经 XGBoost+GBDT+RF 三模型软投票融合推理（P(C0)={p0:.1%} 主导），频次、时长、簇发度及夜间睡眠均未见异常偏离，判定为 C0。"
-        detail = "\n".join(sections + ["5. 判定依据", f"   - {rule_desc}"])
+        detail = "\n".join(sections + [
+            "5. 判定依据",
+            "   - 注：以上单维区间用于辅助理解与护栏说明，最终等级由模型与规则综合判定，非单维硬切。",
+            f"   - {rule_desc}",
+        ])
         return brief, detail
 
     # 5) C1 / C2 异常场景
@@ -470,7 +490,11 @@ def _build_c_explanations(
             f"结合个体基线偏离（{rel_ratio:.2f}x）、簇发强度（{cluster_cnt}次）与夜间睡眠打断（{rest_int_cnt}次），综合判定为 {c_level}。"
         )
 
-    detail = "\n".join(sections + ["5. 判定依据", f"   - {rule_desc}"])
+    detail = "\n".join(sections + [
+        "5. 判定依据",
+        "   - 注：以上单维区间用于辅助理解与护栏说明，最终等级由模型与规则综合判定，非单维硬切。",
+        f"   - {rule_desc}",
+    ])
     return brief, detail
 
 
